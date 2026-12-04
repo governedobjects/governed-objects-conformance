@@ -107,6 +107,7 @@ class AdapterClient:
             raise AdapterError(f"cannot start adapter command {self.command!r}: {exc}") from exc
         self._lines: queue.Queue = queue.Queue()
         self._first_response = True
+        self._ended_by_runner = False
         threading.Thread(target=self._pump, args=(self._proc, self._lines), daemon=True).start()
 
     @staticmethod
@@ -131,6 +132,7 @@ class AdapterClient:
         self._start()
 
     def _terminate(self) -> None:
+        self._ended_by_runner = True
         try:
             if os.name == "posix":
                 os.killpg(self._proc.pid, signal.SIGKILL)
@@ -155,11 +157,25 @@ class AdapterClient:
         self._stderr.seek(0)
         return self._stderr.read().decode("utf-8", "replace")[-limit:]
 
-    def _protocol_error(self, op: Any, problem: str) -> AdapterProtocolError:
+    def protocol_error(self, op: Any, problem: str) -> AdapterProtocolError:
+        """Record a protocol error, end the process and return the exception to raise."""
         message = f"{PROTOCOL_ERROR} ({self.name}, {op!r}): {problem}; process terminated"
         self.protocol_errors.append(message)
         self._terminate()
         return AdapterProtocolError(message)
+
+    def check_still_running(self) -> None:
+        """Raise a protocol error if the adapter ended on its own since its last answer."""
+        status = self._proc.poll()
+        if status is not None and not self._ended_by_runner:
+            raise self.protocol_error("between requests", f"the adapter exited mid-run (exit status {status})")
+
+    def _gone(self, op: Any, how: str) -> AdapterError:
+        stderr = self.stderr_tail()
+        if self._first_response:  # it never answered: a failure to start
+            self._terminate()
+            return AdapterError(f"adapter {self.name} {how}; stderr: {stderr}")
+        return self.protocol_error(op, f"the adapter exited mid-run or {how}; stderr: {stderr}")
 
     def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._counter += 1
@@ -170,7 +186,7 @@ class AdapterClient:
             self._proc.stdin.write(json.dumps(payload) + "\n")
             self._proc.stdin.flush()
         except BrokenPipeError:
-            raise AdapterError(f"adapter {self.name} closed stdin; stderr: {self.stderr_tail()}") from None
+            raise self._gone(payload.get("op"), "closed stdin") from None
         timeout = self.startup_timeout if self._first_response else self.request_timeout
         try:
             line = self._lines.get(timeout=timeout)
@@ -181,16 +197,16 @@ class AdapterClient:
                 f"adapter {self.name} did not answer {payload.get('op')!r} within {timeout:g} s; "
                 f"process terminated; stderr: {stderr}"
             ) from None
-        self._first_response = False
         if not line:
-            raise AdapterError(f"adapter {self.name} closed stdout; stderr: {self.stderr_tail()}")
+            raise self._gone(payload.get("op"), "closed stdout")
+        self._first_response = False
         try:
             response = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise self._protocol_error(payload.get("op"), f"non-JSON line {line[:200]!r}") from exc
+            raise self.protocol_error(payload.get("op"), f"non-JSON line {line[:200]!r}") from exc
         problem = envelope_problem(response, payload["id"])
         if problem:
-            raise self._protocol_error(payload.get("op"), problem)
+            raise self.protocol_error(payload.get("op"), problem)
         return response
 
     def close(self) -> None:

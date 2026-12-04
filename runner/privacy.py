@@ -18,6 +18,7 @@ from typing import Any
 
 ABS_PATH_LABEL = "<abs-path>"
 WORKDIR_LABEL = "<adapter-workdir>"
+LOCAL_LABEL = "<local>"
 # POSIX absolute paths with at least two segments, and Windows drive-letter paths.
 _POSIX = r"(?<![A-Za-z0-9_.\-:/~])/(?:[^\s/\"'`<>|;,()\[\]{}=]+/)+[^\s/\"'`<>|;,()\[\]{}=]*"
 _WINDOWS = r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'`<>|;,()\[\]{}=]*"
@@ -43,6 +44,11 @@ _VCS_KEY = re.compile(r"^(vcs|scm|git|hg|svn)([._\-].*)?$|(^|[._\-])(vcs|commit|
 _HASH = re.compile(r"(?<![0-9A-Za-z])(?:[0-9a-f]{40}|(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,12})(?![0-9A-Za-z])")
 
 
+def redact_paths(value: str) -> str:
+    """The path part of the redaction, which gives the same text on every machine."""
+    return _PATH_RE.sub(ABS_PATH_LABEL, value)
+
+
 class Redactor:
     """Replace local detail in any JSON-like value."""
 
@@ -55,7 +61,7 @@ class Redactor:
             return value
         value = _PATH_RE.sub(ABS_PATH_LABEL, value)
         for lit in self._literals:
-            value = value.replace(lit, "<local>")
+            value = value.replace(lit, LOCAL_LABEL)
         return value
 
     def metadata(self, value: Any, *, build: bool = False) -> Any:

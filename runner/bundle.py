@@ -29,9 +29,9 @@ from pathlib import Path
 from typing import Any
 
 from runner import suite
-from runner.adapter_client import PROTOCOL_ERROR
+from runner.adapter_client import PROTOCOL_ERROR, envelope_problem
 from runner.declaration import claimed_capabilities, extract_declaration, version_problem
-from runner.privacy import ABS_PATH_LABEL, WORKDIR_LABEL, Redactor, environment_block
+from runner.privacy import ABS_PATH_LABEL, LOCAL_LABEL, WORKDIR_LABEL, Redactor, environment_block, redact_paths
 from runner.revisions import load_manifest
 from runner.d22.engine import (
     ADAPTER_ERROR,
@@ -41,6 +41,7 @@ from runner.d22.engine import (
     NOT_EXECUTABLE_ADAPTER,
     NOT_EXECUTABLE_SUITE,
     PASS,
+    RESULT_KEY,
     STATUSES,
     load_draft22_scenarios,
     run_d22_scenario,
@@ -105,7 +106,7 @@ def not_executed_statement(version: str, suite_ids: list[str], adapter_ids: list
     """Claim text naming untested mandatory scenarios, worded differently by cause (IR-003):
     suite-caused (no executable assertions yet) versus adapter-caused (the adapter did not
     declare a capability the scenario needs), for example
-    "Not executed by suite 0.2.0: D22-CON-001, D22-CS4-003."."""
+    "Not executed by suite 0.2.1: D22-CON-001, D22-CS4-003."."""
     parts = []
     if suite_ids:
         parts.append(f"Not executed by suite {version}: {', '.join(suite_ids)}.")
@@ -320,6 +321,7 @@ def build_bundle(
             "request_timeout_seconds": request_timeout,
             "startup_timeout_seconds": startup_timeout,
             "local_detail_included": include_local_detail,
+            "diagnostic_requested": diagnostic_requested,
         },
         "summary": summary,
         "results": {
@@ -347,45 +349,144 @@ def write_bundle(bundle: dict[str, Any], transcript_text: str, out: Path) -> Non
 class _TranscriptReplay:
     """Answers the scenario engine from one recorded transcript line."""
 
-    def __init__(self, capabilities: dict[str, Any], steps: list[dict[str, Any]]):
+    def __init__(self, capabilities: dict[str, Any], steps: list[dict[str, Any]], captures: set[str]):
         self.capabilities = capabilities
         self.steps = steps
+        self.captures = captures
         self.used = 0
         self.differs = False
+        self.exhausted: tuple[str, str] | None = None  # (note prefix text, op) of the first missing step
 
     def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.used >= len(self.steps):
-            self.differs = True
-            raise ValueError("the transcript has no further step")
+            self.exhausted = (_NO_STEP, payload["op"])
+            raise ValueError(_NO_STEP)
         step = self.steps[self.used]
         self.used += 1
-        if not _same_request(payload, step["request"]):
+        if not _same_request(payload, step["request"], self.captures):
             self.differs = True
         return copy.deepcopy(step["response"])
 
 
-_REDACTION = re.compile("(" + re.escape(ABS_PATH_LABEL) + "|<local>)")
+_NO_STEP = "the transcript has no further step"
+# What a redaction label may stand for: a user name, host name or home directory.
+_LOCAL_LITERAL = "([^\\s\"'<>]{3,}?)"
+# The most distinct local values one redactor replaces (user, host, node and two home forms).
+_MAX_LOCAL_LITERALS = 5
+# Request fields that name protocol things. Local redaction never legitimately erases them.
+_PROTOCOL_KEYS = {"op", "actor", "object_id", "type", "to", "effect", "canonical_identity", "type_identity"}
 
 
-def _same_request(sent: Any, recorded: Any) -> bool:
-    """Whether a recorded request is the one the scenario produces. A redaction label in the
-    recorded copy stands for the text it replaced. (Evaluation uses ``sent``, never the copy.)"""
+def _redaction_of(original: str, recorded: str, captures: set[str]) -> bool:
+    """Whether ``recorded`` is ``original`` as the default redaction writes it. Path
+    redaction must match exactly. ``<local>`` stands for a machine-local value this
+    verifier cannot know; what it replaced is collected in ``captures`` and checked by
+    ``_local_redaction_problems``."""
+    by_path = redact_paths(original)
+    if recorded in (original, by_path):
+        return True
+    if LOCAL_LABEL not in recorded:
+        return False
+    pattern = _LOCAL_LITERAL.join(re.escape(part) for part in recorded.split(LOCAL_LABEL))
+    for text in (by_path, original):
+        match = re.fullmatch(pattern, text)
+        if match:
+            captures.update(match.groups())
+            return True
+    return False
+
+
+def _same_request(sent: Any, recorded: Any, captures: set[str], key: str | None = None) -> bool:
+    """Whether a recorded request is the one the scenario produces, allowing for redaction
+    outside protocol fields. (Evaluation uses ``sent``, never the recorded copy.)"""
     if isinstance(sent, dict) and isinstance(recorded, dict):
-        return sent.keys() == recorded.keys() and all(_same_request(v, recorded[k]) for k, v in sent.items())
+        return sent.keys() == recorded.keys() and all(
+            _same_request(v, recorded[k], captures, k) for k, v in sent.items()
+        )
     if isinstance(sent, list) and isinstance(recorded, list):
-        return len(sent) == len(recorded) and all(map(_same_request, sent, recorded))
-    if isinstance(sent, str) and isinstance(recorded, str) and _REDACTION.search(recorded):
-        pattern = "".join(".+" if _REDACTION.fullmatch(p) else re.escape(p) for p in _REDACTION.split(recorded))
-        return re.fullmatch(pattern, sent, re.S) is not None
+        return len(sent) == len(recorded) and all(_same_request(a, b, captures, key) for a, b in zip(sent, recorded))
+    if isinstance(sent, str) and isinstance(recorded, str) and key not in _PROTOCOL_KEYS:
+        return _redaction_of(sent, recorded, captures)
     return suite.canonical_json(sent) == suite.canonical_json(recorded)
 
 
+def _strings(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _strings(v)
+
+
+def _local_redaction_problems(rows: dict[str, dict[str, Any]], captures: set[str]) -> list[str]:
+    """The redactor replaces every occurrence of a few local values. So ``<local>`` may stand
+    for only a few distinct values, none of which still appears in the transcript."""
+    if len(captures) > _MAX_LOCAL_LITERALS:
+        return [f"{LOCAL_LABEL} stands for more distinct values than local redaction replaces"]
+    kept = [s.replace(LOCAL_LABEL, "\0").replace(ABS_PATH_LABEL, "\0")
+            for row in rows.values() for s in _strings(row["steps"])]
+    if any(value in text for value in captures for text in kept):
+        return [f"{LOCAL_LABEL} replaces a value that the transcript also records unredacted"]
+    return []
+
+
+def _envelope_problems(rows: dict[str, dict[str, Any]], captures: set[str]) -> list[str]:
+    """Every recorded response must be a well-formed envelope carrying a request ID the
+    runner could have sent: consecutive within a scenario, increasing across the run."""
+    problems: list[str] = []
+    last = 0
+    for sid in sorted(rows):
+        previous = None
+        for step in rows[sid]["steps"]:
+            response = step["response"]
+            echoed = response.get("id") if isinstance(response, dict) else None
+            problem = envelope_problem(response, echoed)
+            if problem is None:
+                number = re.search(r"-([1-9][0-9]*)$", echoed)
+                n = int(number.group(1)) if number else 0
+                expected_n = previous + 1 if previous is not None else max(n, last + 1)
+                if not number or n != expected_n or not _redaction_of(f"{RESULT_KEY}-{n}", echoed, captures):
+                    problem = f"the response id {echoed!r:.80} is not the ID of the request in this position"
+                previous = last = n
+            if problem:
+                problems.append(f"{sid}: transcript step {step.get('name')!r:.40}: {problem}")
+                break
+    return problems
+
+
+# Notes the runner writes when no response exists to record.
+_NOT_RUN_NOTES = ("adapter unavailable before the scenario could run: ", "adapter not restarted after repeated failures: ")
+_NO_ANSWER = (PROTOCOL_ERROR, "did not answer", "closed stdin", "closed stdout")
+
+
+def _same_messages(derived: list[str], recorded: Any, captures: set[str]) -> bool:
+    return (
+        isinstance(recorded, list)
+        and len(recorded) == len(derived)
+        and all(isinstance(r, str) and _redaction_of(d, r, captures) for d, r in zip(derived, recorded))
+    )
+
+
 def _replay(
-    scenario: dict[str, Any], row: dict[str, Any], result: dict[str, Any], capabilities: dict[str, Any], comparison: str
+    scenario: dict[str, Any],
+    row: dict[str, Any],
+    result: dict[str, Any],
+    capabilities: dict[str, Any],
+    comparison: str,
+    captures: set[str],
 ) -> tuple[str | None, list[str]]:
     """Evaluate a recorded scenario again. Returns (not-executable cause, problems)."""
     sid = scenario["id"]
-    client = _TranscriptReplay(capabilities, row["steps"])
+    errored = result["status"] == ADAPTER_ERROR
+    if errored and not row["steps"] and len(result["notes"]) == 1 and result["notes"][0].startswith(_NOT_RUN_NOTES):
+        found = [f"{sid}: an ADAPTER-ERROR result records failures"] if (
+            result["must_failures"] or result["should_deviations"]) else []
+        return None, found
+    client = _TranscriptReplay(capabilities, row["steps"], captures)
     outcome = run_d22_scenario(client, scenario, relationship_comparison=comparison)
     problems = []
     if client.differs or client.used != len(row["steps"]) or [
@@ -394,9 +495,20 @@ def _replay(
         problems.append(f"{sid}: transcript steps differ from the steps the scenario sends")
     if outcome.status != result["status"]:
         problems.append(f"{sid}: recorded status {result['status']}, but the transcript evaluates to {outcome.status}")
-    # Messages are compared by number: the order of values inside one message can vary.
-    for key, derived in (("must_failures", outcome.must_failures), ("should_deviations", outcome.should_deviations)):
-        if len(result[key]) != len(derived):
+    keys = ["must_failures", "should_deviations", "notes"]
+    if errored and client.exhausted:
+        # The failing request has no response to record. The transcript must stop short of
+        # the scenario's steps and the note must name the first missing one.
+        keys.remove("notes")
+        op = client.exhausted[1]
+        notes = result["notes"]
+        if not (len(notes) == 1 and re.match(rf"step \S+ \({re.escape(op)}\): ", notes[0])
+                and any(marker in notes[0] for marker in _NO_ANSWER)):
+            problems.append(f"{sid}: ADAPTER-ERROR without a note of the request that got no response")
+    elif client.exhausted:
+        problems.append(f"{sid}: {_NO_STEP}")
+    for key in keys:
+        if not _same_messages(getattr(outcome, key), result[key], captures):
             problems.append(f"{sid}: recorded {key} differ from what the transcript evaluates to")
     return outcome.not_executable_cause, problems
 
@@ -538,22 +650,27 @@ def _derived_problems(
     expect("adapter.declaration_valid", adapter["declaration_valid"], not declaration_problems)
 
     per: dict[str, Any] = {}
+    captures: set[str] = set()
+    problems += _envelope_problems(rows, captures)
     comparison = manifest.get("relationship_comparison", "set_with_uniqueness")
     for scenario in scenarios:
         sid = scenario["id"]
         result = results[sid]
         expect(f"{sid}: class", result["class"], scenario_class(scenario))
-        cause = None
-        # An ADAPTER-ERROR has no complete transcript to evaluate; it can never support a claim.
-        if result["status"] != ADAPTER_ERROR:
-            cause, found = _replay(scenario, rows[sid], result, capabilities, comparison)
-            problems += found
+        cause, found = _replay(scenario, rows[sid], result, capabilities, comparison, captures)
+        problems += found
         per[sid] = {**result, "not_executable_cause": cause}
+    problems += _local_redaction_problems(rows, captures)
     summary = _summary(scenarios, per)
     expect("summary", bundle["summary"], summary)
 
     mode = bundle["mode"]
-    requested = mode != "full" and (complete or "diagnostic mode requested" in bundle["claim_support_blockers"])
+    requested = bundle["run_options"]["diagnostic_requested"]
+    if not isinstance(requested, bool):
+        problems.append("run_options.diagnostic_requested is not a boolean")
+    invocation = bundle["environment"].get("local_detail", {}).get("invocation", [])
+    if "--diagnostic" in invocation and requested is not True:
+        problems.append("the recorded invocation asked for diagnostic mode but the run options do not")
     diagnostic = requested or not complete
     expect("mode", mode, "diagnostic" if diagnostic else "full")
     blockers = claim_blockers(

@@ -45,6 +45,9 @@ STATUSES = (PASS, FAIL, SHOULD_DEVIATION, NOT_APPLICABLE, NOT_EXECUTABLE, ADAPTE
 # compatible with a claim. "adapter" means a missing harness capability (or an
 # UNMAPPABLE step) kept a mandatory scenario from running, which blocks a claim.
 NOT_EXECUTABLE_SUITE = "suite"
+# The runner's name for the adapter; request IDs are "<RESULT_KEY>-<n>".
+RESULT_KEY = "adapter"
+NEVER_ISSUED = "never_issued_version_token"
 NOT_EXECUTABLE_ADAPTER = "adapter"
 
 
@@ -164,16 +167,41 @@ def applicability(scenario: dict[str, Any], caps: dict[str, Any]) -> tuple[str |
 # --- execution ----------------------------------------------------------------
 
 
-def supplied_by_requester(record: dict[str, Any]) -> dict[str, Any]:
-    """Content the requester supplied: only what the runner itself sent. Nothing in
-    the adapter's response (``native_request`` included, which is recorded in the
-    transcript for diagnostics only) can exempt a value from a check."""
-    return {"request": record["request"]}
+def supplied_by_requester(template: dict[str, Any], sent: dict[str, Any]) -> dict[str, Any]:
+    """Content of one request, by where it came from. ``request`` is what the scenario
+    wrote. ``echoed`` holds each value taken through a ``$`` reference, which comes from
+    the adapter's own responses or declarations. Nothing else in a response
+    (``native_request`` included, recorded for diagnostics only) is requester content."""
+    echoed: list[Any] = []
+
+    def written(source: Any, value: Any) -> Any:
+        if isinstance(source, str) and source.startswith("$"):
+            echoed.append(value)
+            return None
+        if isinstance(source, dict) and isinstance(value, dict):
+            return {k: written(source.get(k), v) for k, v in value.items()}
+        if isinstance(source, list) and isinstance(value, list):
+            return [written(x, y) for x, y in zip(source, value)]
+        return value
+
+    return {"request": written(template, sent), "echoed": echoed}
+
+
+def _token_order(token: Any) -> tuple[bool, Any]:
+    return isinstance(token, str), token
 
 
 def token_grammar(caps: dict[str, Any]) -> str | None:
-    grammar = caps.get("version_token_grammar")
-    return grammar.split()[0] if isinstance(grammar, str) and grammar else None
+    """The usable declared grammar. An unusable one filters nothing; ``grammar_violations``
+    fails the scenario for it."""
+    pattern, _ = referee.compile_grammar(caps.get("version_token_grammar"))
+    return pattern.pattern if pattern else None
+
+
+def _unusable_never_issued(caps: dict[str, Any]) -> str | None:
+    if NEVER_ISSUED in caps and referee.as_token(caps[NEVER_ISSUED]) is None:
+        return f"capabilities.{NEVER_ISSUED} {caps[NEVER_ISSUED]!r:.80} is not an Object Version token"
+    return None
 
 
 def run_d22_scenario(
@@ -207,7 +235,14 @@ def run_d22_scenario(
         out.notes.append(reason)
         return out
 
-    ctx: dict[str, Any] = {"caps": caps, "_steps": [], "_req": {}}
+    unusable = _unusable_never_issued(caps)
+    if unusable and f"$caps.{NEVER_ISSUED}" in json.dumps([scenario.get("steps"), scenario.get("assert")]):
+        # It is never sent: a container in a request would count as requester content.
+        out = ScenarioOutcome(sid, FAIL)
+        out.must_failures.append(f"[declaration] {unusable}; no step was sent")
+        return out
+
+    ctx: dict[str, Any] = {"caps": caps, "_steps": [], "_req": {}, "_supplied": []}
     out = ScenarioOutcome(sid, PASS)
     for idx, step in enumerate(scenario.get("steps", [])):
         op = step["op"]
@@ -218,7 +253,9 @@ def run_d22_scenario(
         payload["op"] = op
         name = step.get("as") or f"_{idx}"
         try:
-            resp = client.request(payload)
+            # Keys in the order the transcript records them, so that --verify-bundle derives
+            # the same message text again.
+            resp = json.loads(json.dumps(client.request(payload), sort_keys=True))
         except Exception as exc:  # noqa: BLE001
             out.status = ADAPTER_ERROR
             out.notes.append(f"step {name} ({op}): {exc}")
@@ -226,7 +263,8 @@ def run_d22_scenario(
         record = {"name": name, "op": op, "request": payload, "response": resp}
         ctx["_steps"].append(record)
         out.steps.append(record)
-        ctx["_req"][name] = supplied_by_requester(record)
+        ctx["_req"][name] = supplied_by_requester(step, payload)
+        ctx["_supplied"].append(ctx["_req"][name])
         ctx[name] = resp
         ctx["_last"] = resp
         if resp.get("ok") is False:
@@ -254,6 +292,9 @@ def run_d22_scenario(
             out.status = ADAPTER_ERROR
             out.notes.append(f"step {name} ({op}) unexpectedly UNMAPPABLE: {resp.get('outcome_detail')}")
             return out
+
+    for problem in referee.grammar_violations([s["response"] for s in out.steps], caps.get("version_token_grammar")):
+        out.must_failures.append(f"[declaration] {problem}")
 
     for assertion in scenario.get("assert", []):
         level = assertion.get("level", scenario.get("modality", "MUST"))
@@ -354,11 +395,7 @@ def _evaluate(
     if "no_disclosure" in a:
         spec = a["no_disclosure"]
         sources = spec["protected_from"] if isinstance(spec["protected_from"], list) else [spec["protected_from"]]
-        protected: dict[str, set[Any]] = {"tokens": set(), "strings": set()}
-        for src in sources:
-            part = referee.protected_values(_observer(_step(ctx, src)))
-            protected["tokens"] |= part["tokens"]
-            protected["strings"] |= part["strings"]
+        protected = referee.combined_protected([_observer(_step(ctx, src)) for src in sources])
         for literal in spec.get("protected_literals", []):
             # A protected_literals entry is a version token only when it looks like one
             # (int, or digit-string); other strings are secret-state content, not tokens.
@@ -369,11 +406,14 @@ def _evaluate(
             else:
                 protected["strings"].add(literal)
         # The runner sends this adapter-declared token as a precondition. It is only
-        # requester content if the declaration is true; a real Object Version is not.
-        never_issued = referee.as_token(ctx["caps"].get("never_issued_version_token"))
-        if never_issued is not None and str(never_issued) in {str(t) for t in protected["tokens"]}:
+        # requester content if it is a token that holds nothing protected.
+        unusable = _unusable_never_issued(ctx["caps"])
+        if unusable:
+            return False, unusable, None
+        if NEVER_ISSUED in ctx["caps"] and referee.holds_protected(ctx["caps"][NEVER_ISSUED], protected):
             return False, (
-                f"capabilities.never_issued_version_token {never_issued!r} is an Object Version of a protected object"
+                f"capabilities.{NEVER_ISSUED} {ctx['caps'][NEVER_ISSUED]!r} is or contains an Object Version "
+                "or other protected value of a protected object"
             ), None
         leaks: list[str] = []
         observed: list[dict[str, Any]] = []
@@ -387,7 +427,7 @@ def _evaluate(
             leaks.extend(f"{s}: {leak}" for leak in found)
             observed.append({"step": s, "outcome": resp.get("outcome"), "caller_result": resp["caller_result"]})
         evidence = {
-            "protected": {"tokens": sorted(protected["tokens"]), "strings": sorted(protected["strings"])},
+            "protected": {"tokens": sorted(protected["tokens"], key=_token_order), "strings": sorted(protected["strings"])},
             "observed": observed,
             "leaks": leaks,
         }
@@ -403,14 +443,15 @@ def _evaluate(
         base = steps[0]
         base_resp = _step(ctx, base)
         diffs: list[str] = []
+        known = referee.combined_protected([_observer(rec["response"]) for rec in ctx["_steps"]])
         for s in steps[1:]:
             resp = _step(ctx, s)
             if resp.get("outcome") != base_resp.get("outcome"):
                 diffs.append(f"outcome {base}={base_resp.get('outcome')} vs {s}={resp.get('outcome')}")
                 continue
             if spec.get("content", True):
-                left = referee.normalize_for_invariance(base_resp.get("caller_result"), ctx["_req"][base])
-                right = referee.normalize_for_invariance(resp.get("caller_result"), ctx["_req"][s])
+                left = referee.normalize_for_invariance(base_resp.get("caller_result"), ctx["_req"][base], known)
+                right = referee.normalize_for_invariance(resp.get("caller_result"), ctx["_req"][s], known)
                 diff = referee.first_difference(left, right)
                 if diff:
                     diffs.append(f"content {base} vs {s} at {diff}")
@@ -439,13 +480,13 @@ def _evaluate(
         final_proj = referee.history_projection(history, ["effect", "object_version"])
         names = [rec["name"] for rec in ctx["_steps"]]
         window = ctx["_steps"][: names.index(spec["history"]) + 1]
-        for rec in window:
+        for rec, supplied in zip(window, ctx["_supplied"]):
             req = rec["request"]
             resp = rec["response"]
             if req.get("object_id") != oid:
                 continue
             if "caller_result" in resp:
-                for path, tok in referee.exposed_versions(resp["caller_result"], supplied_by_requester(rec), grammar):
+                for path, tok in referee.exposed_versions(resp["caller_result"], supplied, grammar):
                     exposures.append((rec["name"], path, tok))
             view = _observer(resp)
             if view and view.get("canonical_identity") == oid:
@@ -456,7 +497,7 @@ def _evaluate(
                 if proj != final_proj[: len(proj)]:
                     prefix_problems.append(f"history observed at {rec['name']} is not a prefix of the final history")
         problems = referee.lineage_violations(history, current, exposures) + prefix_problems
-        evidence = {"history_versions": referee.history_versions(history), "exposed": sorted({t for _, _, t in exposures})}
+        evidence = {"history_versions": referee.history_versions(history), "exposed": sorted({t for _, _, t in exposures}, key=_token_order)}
         if problems:
             return False, "; ".join(problems[:10]), evidence
         return True, "", evidence

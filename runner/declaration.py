@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from runner.d22.referee import as_token, compile_grammar
+
 # A claim-supporting bundle needs a concrete implementation version. Third-party version
 # formats vary, so semantic versioning is not required; only empty values and these
 # placeholder prefixes (case-insensitive) are refused.
@@ -57,6 +59,12 @@ def extract_declaration(caps: dict[str, Any], manifest: dict[str, Any]) -> tuple
     if not isinstance(profiles, list) or not all(isinstance(p, str) for p in profiles):
         problems.append("capabilities.profiles_claimed must be a list of profile names (possibly empty)")
         profiles = []
+    # Both values change how evidence is read, so their shape is checked.
+    if "never_issued_version_token" in caps and as_token(caps["never_issued_version_token"]) is None:
+        problems.append("capabilities.never_issued_version_token must be an integer or a non-empty string")
+    grammar_problem = compile_grammar(caps.get("version_token_grammar"))[1]
+    if grammar_problem:
+        problems.append(f"capabilities.{grammar_problem}")
     declaration = {
         "self_declared": True,
         "implementation": {"name": name, "version": version},

@@ -124,7 +124,7 @@ def _relationship_sets_equal(
             if err:
                 return False, f"{label} collection: {err}"
         if set(left_triples) != set(right_triples):
-            return False, f"relationship sets differ: {set(left_triples)!r} != {set(right_triples)!r}"
+            return False, f"relationship sets differ: {sorted(set(left_triples))!r} != {sorted(set(right_triples))!r}"
         return True, ""
 
     left = _canonical_relationships_sorted(left_rels)

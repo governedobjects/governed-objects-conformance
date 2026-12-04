@@ -14,13 +14,10 @@ from runner import suite
 from runner.adapter_client import AdapterClient, AdapterError
 from runner.adapter_client import DEFAULT_REQUEST_TIMEOUT, DEFAULT_STARTUP_TIMEOUT
 from runner.bundle import build_bundle, write_bundle
-from runner.d22.engine import ADAPTER_ERROR, ScenarioOutcome, load_draft22_scenarios, run_d22_scenario
+from runner.d22.engine import ADAPTER_ERROR, RESULT_KEY, ScenarioOutcome, load_draft22_scenarios, run_d22_scenario
 from runner.d22.report import write_reports
 from runner.declaration import extract_declaration
 from runner.privacy import Redactor
-
-RESULT_KEY = "adapter"
-
 
 def redact_errors(errors: list[str], include_local_detail: bool) -> list[str]:
     return Redactor(enabled=not include_local_detail).apply(errors)
@@ -84,10 +81,24 @@ def run_draft22(repo_root: Path, manifest: dict[str, Any], args: argparse.Namesp
                     print(f"[{RESULT_KEY}] {sid}: {outcome.status}")
                     continue
                 try:
+                    client.check_still_running()
+                except AdapterError as exc:
+                    # Recorded against the scenario about to run; the next one restarts.
+                    dead_reason = str(exc)
+                    outcome = ScenarioOutcome(sid, ADAPTER_ERROR)
+                    outcome.notes.append(f"adapter unavailable before the scenario could run: {exc}")
+                    per[sid], steps[sid] = outcome.as_dict(), outcome.steps
+                    print(f"[{RESULT_KEY}] {sid}: {outcome.status}")
+                    continue
+                try:
                     if dead_reason is not None or not client.alive:
                         # A previous request timed out (or the adapter died): start it again.
                         client.restart()
-                        client.read_capabilities()
+                        again = client.request({"op": "capabilities"}).get("capabilities") or {}
+                        if suite.canonical_json(again) != suite.canonical_json(caps):
+                            raise client.protocol_error(
+                                "capabilities", "the capabilities differ from the original declaration after a restart"
+                            )
                         dead_reason = None
                         failed_starts = 0
                     client.request({"op": "reset"})

@@ -21,6 +21,22 @@ from typing import Any, Iterator
 
 _ABSENT = object()
 
+
+class _Mask:
+    """What invariance puts in place of content that may vary. It is not a string, so
+    nothing an adapter returns can equal it."""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def __repr__(self) -> str:
+        return repr(self.text)
+
+
+REQUESTER = _Mask("<requester>")
+_VOLATILE = _Mask("<volatile>")
+_CANONICAL_INTEGER = re.compile(r"-?(0|[1-9][0-9]{0,99})")
+
 VERSION_KEY = re.compile(r"^(object|resulting|actual|expected|current|previous|new)?version(highwater)?$")
 _TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$")
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -53,6 +69,18 @@ def walk(value: Any, path: str = "$") -> Iterator[tuple[str, str | None, Any]]:
                 yield child_path, None, child
     else:
         yield path, None, value
+
+
+def walk_keys(value: Any, path: str = "$") -> Iterator[tuple[str, Any]]:
+    """Yield (path, key) for every dictionary key at any depth, empty values included."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            child_path = f"{path}.{key}"
+            yield child_path, key
+            yield from walk_keys(child, child_path)
+    elif isinstance(value, list):
+        for idx, child in enumerate(value):
+            yield from walk_keys(child, f"{path}[{idx}]")
 
 
 def scalar_leaves(value: Any) -> set[Any]:
@@ -123,8 +151,9 @@ def protected_values(view: dict[str, Any] | None) -> dict[str, set[Any]]:
     lifecycle state, Canonical Relationships and Canonical History content."""
     tokens: set[Any] = set()
     strings: set[str] = set()
+    history: set[Any] = set()
     if not view:
-        return {"tokens": tokens, "strings": strings}
+        return {"tokens": tokens, "strings": strings, "history": history}
     cur = as_token(view.get("object_version"))
     if cur is not None:
         tokens.add(cur)
@@ -132,6 +161,7 @@ def protected_values(view: dict[str, Any] | None) -> dict[str, set[Any]]:
         tok = as_token(entry.get("object_version"))
         if tok is not None:
             tokens.add(tok)
+            history.add(tok)
         for key in ("relationship_type", "relationship_target"):
             if isinstance(entry.get(key), str):
                 strings.add(entry[key])
@@ -143,7 +173,55 @@ def protected_values(view: dict[str, Any] | None) -> dict[str, set[Any]]:
             if isinstance(rel.get(key), str):
                 strings.add(rel[key])
     strings = {s for s in strings if len(s) >= _MIN_PROTECTED_STRING}
-    return {"tokens": tokens, "strings": strings}
+    return {"tokens": tokens, "strings": strings, "history": history}
+
+
+def combined_protected(views: list[dict[str, Any] | None]) -> dict[str, set[Any]]:
+    out = protected_values(None)
+    for view in views:
+        for key, values in protected_values(view).items():
+            out[key] |= values
+    return out
+
+
+# --- requester content -------------------------------------------------------
+
+
+def _spellings(token: Any) -> set[Any]:
+    """A token and, for a canonical integer, its other JSON spelling."""
+    if isinstance(token, int):
+        return {token, str(token)}
+    return {token, int(token)} if _CANONICAL_INTEGER.fullmatch(token) else {token}
+
+
+def _may_exempt(value: Any, protected: dict[str, set[Any]]) -> bool:
+    """Whether a value the runner took from the adapter and sent back may exempt itself.
+    A revision in observed history may. Anything else may not be a protected string, nor
+    contain another protected value."""
+    if str(value) in {str(t) for t in protected.get("history", ())}:
+        return True
+    if value in protected["strings"]:
+        return False
+    own = _spellings(value)
+    others = {"tokens": {t for t in protected["tokens"] if t not in own}, "strings": protected["strings"]}
+    return not find_disclosures({"token": value}, others, {})
+
+
+def requester_content(requester_supplied: Any, protected: dict[str, set[Any]] | None = None) -> set[Any]:
+    """The values that count as supplied by the requester (AUTH-DISCLOSE-001).
+
+    ``requester_supplied`` holds the content the scenario wrote and, under ``echoed``,
+    the values the runner took from adapter responses (or declarations) and sent back.
+    An echoed value exempts only itself, and only if it is a single token."""
+    echoed: list[Any] = []
+    if isinstance(requester_supplied, dict) and "echoed" in requester_supplied:
+        echoed = requester_supplied["echoed"]
+        requester_supplied = {k: v for k, v in requester_supplied.items() if k != "echoed"}
+    out = scalar_leaves(requester_supplied)
+    for value in echoed:
+        if as_token(value) is not None and (protected is None or _may_exempt(value, protected)):
+            out |= _spellings(value)
+    return out
 
 
 def _volatile(leaf: Any) -> bool:
@@ -155,33 +233,42 @@ def find_disclosures(
     protected: dict[str, set[Any]],
     requester_supplied: Any,
 ) -> list[str]:
-    """Return every place a protected value appears in the caller-visible result.
+    """Return every place a protected value appears in the caller-visible result, as a
+    value or as a dictionary key.
 
     Requester-supplied content is not protected (AUTH-DISCLOSE-001), so any
     value the requester sent is excluded. Numbers match equal tokens; strings
     match protected tokens and protected strings as whole words."""
-    supplied = scalar_leaves(requester_supplied)
+    supplied = requester_content(requester_supplied, protected)
     tokens = {t for t in protected["tokens"] if t not in supplied and str(t) not in supplied}
     int_tokens = {t for t in tokens if isinstance(t, int)}
     str_tokens = {t for t in tokens if isinstance(t, str)}
     strings = {s for s in protected["strings"] if s not in supplied}
-    word_patterns = [(s, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(s)}(?![A-Za-z0-9_])")) for s in strings]
-    str_token_patterns = [(t, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])")) for t in str_tokens]
-    int_token_patterns = [(t, re.compile(rf"(?<![0-9]){t}(?![0-9])")) for t in int_tokens]
+    # Sorted, so that --verify-bundle derives the same message text again.
+    word_patterns = [(s, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(s)}(?![A-Za-z0-9_])")) for s in sorted(strings)]
+    str_token_patterns = [
+        (t, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])")) for t in sorted(str_tokens)
+    ]
+    int_token_patterns = [(t, re.compile(rf"(?<![0-9]){t}(?![0-9])")) for t in sorted(int_tokens)]
     leaks: list[str] = []
-    for path, _, leaf in walk(caller_result):
+    found = [(path, leaf) for path, _, leaf in walk(caller_result)]
+    found += [(f"{path} (key)", key) for path, key in walk_keys(caller_result)]
+    for path, leaf in found:
         if leaf is None or isinstance(leaf, bool):
             continue
         if isinstance(leaf, (int, float)):
             if leaf in int_tokens:
                 leaks.append(f"{path}={leaf!r} (Object Version)")
             continue
-        if not isinstance(leaf, str) or _volatile(leaf):
-            continue
-        if leaf in supplied:
+        if not isinstance(leaf, str) or leaf in supplied:
             continue
         if leaf in str_tokens:
             leaks.append(f"{path}={leaf!r} (Object Version)")
+            continue
+        if _volatile(leaf):
+            # Only the text search is skipped: equality with a protected value still counts.
+            if leaf in strings:
+                leaks.append(f"{path}={leaf!r} (protected value {leaf!r})")
             continue
         if leaf.isdigit() and int(leaf) in int_tokens:
             leaks.append(f"{path}={leaf!r} (Object Version)")
@@ -198,13 +285,26 @@ def find_disclosures(
     return leaks
 
 
+def holds_protected(token: Any, protected: dict[str, set[Any]]) -> bool:
+    """Whether a token is, or contains, a protected Object Version or string. The token
+    exempts nothing here, itself included, and its shape does not mask it."""
+    text = str(token)
+    if text in {str(t) for t in protected["tokens"]} or text in protected["strings"]:
+        return True
+    return bool(find_disclosures({"token": token}, protected, {}))
+
+
 # --- outcome and content invariance -----------------------------------------
 
 
-def normalize_for_invariance(caller_result: Any, requester_supplied: Any) -> Any:
+def normalize_for_invariance(
+    caller_result: Any, requester_supplied: Any, protected: dict[str, set[Any]] | None = None
+) -> Any:
     """Mask content that AUTH-DISCLOSE-001 allows to vary: values the requester
-    supplied, and volatile request identifiers and timestamps."""
-    supplied = scalar_leaves(requester_supplied)
+    supplied, and volatile request identifiers and timestamps. A UUID- or
+    timestamp-shaped value equal to a protected one is not volatile."""
+    supplied = requester_content(requester_supplied, protected)
+    held = {str(t) for t in protected["tokens"]} | protected["strings"] if protected else set()
 
     def norm(value: Any) -> Any:
         if isinstance(value, dict):
@@ -214,15 +314,12 @@ def normalize_for_invariance(caller_result: Any, requester_supplied: Any) -> Any
         if value is None or isinstance(value, bool):
             return value
         if value in supplied:
-            return "<requester>"
-        if _volatile(value):
-            return "<volatile>"
+            return REQUESTER
+        if _volatile(value) and value not in held:
+            return _VOLATILE
         return value
 
     return norm(caller_result)
-
-
-REQUESTER = "<requester>"
 
 
 def _requester_echo(a: Any, b: Any) -> bool:
@@ -263,12 +360,52 @@ def first_difference(left: Any, right: Any, path: str = "$") -> str | None:
 # --- lineage -----------------------------------------------------------------
 
 
+def compile_grammar(grammar: Any) -> tuple[re.Pattern[str] | None, str | None]:
+    """The declared ``version_token_grammar`` as (pattern, problem). The expression is the
+    text up to the first whitespace; anything after it is commentary."""
+    if grammar is None:
+        return None, None
+    if not isinstance(grammar, str) or not grammar.split():
+        return None, "version_token_grammar must be a non-empty string"
+    try:
+        return re.compile(grammar.split()[0]), None
+    except (re.error, RecursionError, OverflowError) as exc:
+        return None, f"version_token_grammar is not a regular expression ({exc})"
+
+
+def grammar_violations(responses: list[dict[str, Any]], grammar: Any) -> list[str]:
+    """Object Versions observed in canonical history that the declared grammar does not
+    match. A grammar also decides which exposed values count as Object Versions, so one
+    that does not fit the implementation's own tokens cannot be accepted."""
+    if grammar is None:
+        return []
+    pattern, problem = compile_grammar(grammar)
+    observed: dict[str, None] = {}
+    for resp in responses:
+        view = resp.get("semantic_view")
+        canonical = resp.get("canonical_history")
+        entries = list(history_of(view if isinstance(view, dict) else None))
+        entries += canonical if isinstance(canonical, list) else []
+        for entry in entries:
+            version = entry.get("object_version") if isinstance(entry, dict) else None
+            if version is None:  # reported by the lineage check
+                continue
+            token = as_token(version)
+            if pattern is None or token is None or not pattern.fullmatch(str(token)):
+                observed[repr(version)] = None
+    if not observed:
+        return []
+    listed = ", ".join(list(observed)[:6])
+    why = problem or f"declared version_token_grammar {grammar!r} does not match"
+    return [f"{why}: Object Version(s) observed in history: {listed}"]
+
+
 def exposed_versions(
     caller_result: Any, requester_supplied: Any, grammar: str | None
 ) -> list[tuple[str, int]]:
     """Object Versions a result exposes: values under version-bearing keys that
     are in the declared token grammar and were not supplied by the requester."""
-    supplied = scalar_leaves(requester_supplied)
+    supplied = requester_content(requester_supplied)
     pattern = re.compile(grammar) if grammar else None
     out: list[tuple[str, int]] = []
     for path, key, leaf in walk(caller_result):
