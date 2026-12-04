@@ -8,11 +8,11 @@ Version numbers of the suite, the specification and any runtime are independent 
 
 | Suite version | Specification revision targeted | Scope |
 | --- | --- | --- |
-| `0.1.0` | `v0alpha1 draft2.2` | Core |
+| `0.2.0` | `v0alpha1 draft2.2` | Core |
 
 The suite version is stored only in the file `VERSION`. `SUITE.json` states which specification revision each suite version targets. Suite, specification and runtime version numbers are not linked: a new suite version may target the same specification revision, and a runtime release does not imply a suite release.
 
-`VERSION` is `0.1.0`. A `0.x` suite version is not itself a pre-release marker: results from it can support a claim once the other [release rules](#release-rules) are met. A suite version with a semantic-version pre-release suffix (`-dev`, `-alpha`, `-beta`, `-rc.1` and the like) is what cannot support a claim.
+`VERSION` is `0.2.0`. A `0.x` suite version is not itself a pre-release marker: results from it can support a claim once the other [release rules](#release-rules) are met. A suite version with a semantic-version pre-release suffix (`-dev`, `-alpha`, `-beta`, `-rc.1` and the like) is what cannot support a claim.
 
 ## What is in this repository
 
@@ -49,7 +49,7 @@ A run writes to the output directory:
 - `transcripts/adapter.jsonl`: what the adapter was sent and answered.
 - `latest.md`, `requirement-coverage.md`, `scenario-map.md`, `disclosure-evidence.md`: human-readable reports.
 
-The bundle is **self-attested**. The party that ran the suite produced it, and the suite does not verify the adapter or the implementation behind it. Hashes detect accidental or careless edits (`--verify-bundle`); they are not signatures and do not stop someone who edits a bundle and recomputes its hash. The bundle is not certification, endorsement or a production-readiness finding.
+The bundle is **self-attested**. The party that ran the suite produced it, and the suite does not verify the adapter or the implementation behind it. `--verify-bundle` checks the hashes and derives the claim-relevant fields again from this suite, the declared capabilities and the recorded transcript. That detects inconsistent edits; it is not a signature and does not stop someone who rewrites the declaration or the transcript consistently. The bundle is not certification, endorsement or a production-readiness finding.
 
 By default the bundle and reports contain no absolute paths, user names, host names or home directories, and the environment block keeps only the operating-system family, architecture, Python version and suite version. Source-control details (revision, time, modified flag) and commit-hash strings in adapter-supplied metadata are also removed by default. `--include-local-detail` keeps local detail for private diagnostics, records that in the bundle and shows a warning in the console and report: such a bundle should be reviewed before sharing. Claim support is not affected.
 
@@ -65,13 +65,13 @@ The Governed Objects Specification's [TRADEMARKS.md](https://github.com/governed
 
 When a bundle supports a claim, its `claim_text` field contains wording of the form:
 
-> `<implementation> <version>` passes the Governed Objects Conformance Suite `<suite version>` for `v0alpha1 draft2.2` Core (self-attested; not certified). [Not executed by suite `<suite version>`: `<IDs>`.] Conditional capabilities claimed: `<capability>`, ...
+> `<implementation> <version>` passes the Governed Objects Conformance Suite `<suite version>` for `v0alpha1 draft2.2` Core (self-attested; not certified). [Not executed by suite `<suite version>`: `<IDs>`.] Conditional capabilities claimed: `<capability>`, ... [SHOULD deviations: `<IDs>`.] [Profiles declared but not tested by this suite: `"<profile>"`, ...]
 
 ## Release rules
 
 1. **Pre-release suites never support claims.** A suite whose version has a semantic-version pre-release suffix (`-dev`, `-alpha`, `-beta`, `-rc.1` and the like) cannot produce a claim-supporting bundle.
 2. **Untested mandatory scenarios are named, and only a suite-caused gap is compatible with a claim.** A mandatory scenario can be NOT EXECUTABLE for one of two different reasons, worded differently in the bundle, the claim text and the human-readable report:
-   - **Suite-caused**: the scenario defines no assertions yet (planned for a later suite version), whatever the adapter declares. This does not block a claim. Named, for example: "Not executed by suite 0.1.0: D22-CON-001, D22-CS4-003."
+   - **Suite-caused**: the scenario defines no assertions yet (planned for a later suite version), whatever the adapter declares. This does not block a claim. Named, for example: "Not executed by suite 0.2.0: D22-CON-001, D22-CS4-003."
    - **Adapter-caused**: the scenario's trigger condition is present, but a harness capability it also needs was not declared, or a step came back UNMAPPABLE. This blocks a claim: an adapter cannot obtain a claim-supporting result by declaring fewer capabilities than its implementation has. Named, for example: "Not executed because the adapter did not declare a capability the scenario needs: C-REL-009."
 
 Other conditions, all required: a full run of every scenario (not `--diagnostic`, not a subset); a complete adapter declaration; fixture definitions acknowledged by the adapter; an unmodified suite whose files match `SUITE-MANIFEST.json`; a concrete implementation version (non-empty and not a placeholder such as one starting with `unversioned`, `unknown` or `dev`; semantic versioning is not required); and no FAIL or ADAPTER-ERROR on any scenario. A request that times out is reported as ADAPTER-ERROR.

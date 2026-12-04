@@ -62,7 +62,7 @@ def _run(root: Path, out: Path, command: str = FAKE, *, diagnostic=False, scenar
 class SuiteIdentityTests(unittest.TestCase):
     def test_version_is_single_semver_source(self):
         version = suite.read_version(ROOT)
-        self.assertEqual(version, "0.1.0")
+        self.assertEqual(version, "0.2.0")
         self.assertFalse(suite.is_prerelease(version))
         self.assertTrue(suite.is_prerelease("0.1.0-dev"))
         self.assertFalse(suite.is_prerelease("1.0.0"))

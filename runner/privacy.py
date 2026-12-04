@@ -73,6 +73,10 @@ class Redactor:
             for k, v in value.items():
                 if isinstance(k, str) and (_VCS_ANY.search(k) or (build and _VCS_KEY.search(k))):
                     continue
+                if k == "never_issued_version_token" and not build:
+                    # A version token the runner sends in requests, not a commit hash.
+                    out[k] = v
+                    continue
                 out[k] = self._clean(v, build or k in ("build", "optional_build_metadata"))
             return out
         if isinstance(value, (list, tuple)):

@@ -52,7 +52,7 @@ Every request is a JSON object with `op` and an `id`. Governed operations name a
 | `detach` | Operational-metadata-only operation (conditional on `operational_metadata_ops`) | **`object_id`**, `actor` |
 | `restore` | Restore objects through your implementation's governed restoration path | **`actor`**, **`objects`** |
 | `get_history` / `replay` / `semantic_view` | Observer channel: administrative reads of canonical history, replayed state and the semantic view | **`object_id`** |
-| `set_clock` | Not sent by suite `0.1.0` (see section 6) | **`at`** |
+| `set_clock` | Not sent by suite `0.2.0` (see section 6) | **`at`** |
 
 Notes:
 
@@ -89,7 +89,7 @@ The `capabilities` response is your **self-declaration**. The runner records it 
 | `spec_version` | `v0alpha1` |
 | `spec_revision` | `draft2.2` |
 | `core_claimed` | `true` |
-| `profiles_claimed` | list of profile names, possibly empty (the Core suite does not test profiles) |
+| `profiles_claimed` | list of profile names, possibly empty (the Core suite does not test profiles, and the claim text says so for each one listed) |
 
 An incomplete declaration aborts a full run; a diagnostic run records it and is never claim-supporting. `spec_version` and `spec_revision` must match the target stated in the suite's `SUITE.json`.
 
@@ -126,7 +126,7 @@ These are distinct results and neither is a PASS.
 
 A **mandatory** scenario that is NOT EXECUTABLE does not by itself stop a claim, but it is named in the claim text and in the report (section 8).
 
-**Scenarios with no assertions.** The runner never executes a scenario whose `assert` list is empty: it is recorded as NOT EXECUTABLE, whatever the adapter declares, its steps are not sent to the adapter, and the note says the suite does not yet test it (planned for suite `0.2.0`). The rule is generic, not tied to scenario IDs. In suite `0.1.0` it applies to `D22-CON-001` (concurrent invocation) and `D22-CS4-003` (timestamp independence); see [gap-table.md](gap-table.md). Declaring `concurrent_invocation` or `harness_clock` has no effect in `0.1.0`: those scenarios are NOT EXECUTABLE either way, and `set_clock` is never sent.
+**Scenarios with no assertions.** The runner never executes a scenario whose `assert` list is empty: it is recorded as NOT EXECUTABLE, whatever the adapter declares, its steps are not sent to the adapter, and the note says the suite does not yet test it (planned for a later suite version). The rule is generic, not tied to scenario IDs. In suite `0.2.0` it applies to `D22-CON-001` (concurrent invocation) and `D22-CS4-003` (timestamp independence); see [gap-table.md](gap-table.md). Declaring `concurrent_invocation` or `harness_clock` has no effect in `0.2.0`: those scenarios are NOT EXECUTABLE either way, and `set_clock` is never sent.
 
 ## 7. Timeouts
 
@@ -134,6 +134,7 @@ A **mandatory** scenario that is NOT EXECUTABLE does not by itself stop a claim,
 - The first response (to `capabilities`) has `--startup-timeout` seconds (default **300**), so an adapter may build before it answers.
 - A request that does not answer in time is **terminated**: the adapter's process group is killed, the scenario is recorded as **ADAPTER-ERROR** (never PASS or NOT EXECUTABLE), and the runner restarts the adapter for the next scenario. If restarting fails twice in a row, the remaining scenarios are reported as ADAPTER-ERROR.
 - A bundle with ADAPTER-ERROR on any scenario is not claim-supporting.
+- **Protocol errors.** Each response must be a JSON object that echoes the request `id` exactly, has a boolean `ok` and, when `ok` is true, a protocol `outcome`. Otherwise the adapter process is terminated, the scenario is ADAPTER-ERROR, the bundle is not claim-supporting and the run exits with a failure after writing its reports.
 - Choose timeouts that suit your implementation; both values are recorded in the bundle under `run_options`.
 
 ## 8. The results bundle and claims
@@ -145,7 +146,7 @@ Each run writes `results-bundle.json` (format `governed-objects-conformance-resu
 | `attestation` | `self-attested`, `certification: none`, and the statement |
 | `mode`, `claim_supporting`, `claim_support_blockers`, `label` | whether the run can support a claim and why not |
 | `claim_text` | wording for a claim; `null` unless `claim_supporting` |
-| `not_executed_statement` | for example "Not executed by suite 0.1.0: D22-CON-001, D22-CS4-003." when mandatory scenarios could not be executed; present whether or not the bundle supports a claim |
+| `not_executed_statement` | for example "Not executed by suite 0.2.0: D22-CON-001, D22-CS4-003." when mandatory scenarios could not be executed; present whether or not the bundle supports a claim |
 | `suite` | name, version, `prerelease`, integrity status against `SUITE-MANIFEST.json` |
 | `spec` | specification version, revision, profile scope |
 | `scenario_manifest` | scenario count and a hash of the scenario set |
@@ -165,9 +166,9 @@ Each run writes `results-bundle.json` (format `governed-objects-conformance-resu
 5. **a concrete implementation version**: non-empty and not a placeholder. Placeholders are values starting (case-insensitively) with `unversioned`, `unknown` or `dev`. Third-party version formats vary, so semantic versioning is not required;
 6. no FAIL and no ADAPTER-ERROR.
 
-NOT APPLICABLE, NOT EXECUTABLE and SHOULD-DEVIATION results do not block a claim. Whenever mandatory scenarios are NOT EXECUTABLE, `claim_text` (when present), `not_executed_statement` and `latest.md` name them. There is no flag that overrides these rules.
+NOT APPLICABLE, NOT EXECUTABLE and SHOULD-DEVIATION results do not block a claim. Whenever mandatory scenarios are NOT EXECUTABLE, `claim_text` (when present), `not_executed_statement` and `latest.md` name them. `claim_text` also names every scenario with a SHOULD deviation, and lists any declared profiles as not tested by this suite. There is no flag that overrides these rules.
 
-Integrity is hash-based only. `--verify-bundle DIR` checks that a bundle is internally consistent and was produced by this unmodified suite. It is not a signature; it does not detect an adapter that lies or a bundle edited together with its hash. Signing belongs with a certification program, not this suite. The bundle is self-attested.
+Integrity is hash-based only. `--verify-bundle DIR` checks the hashes and that the bundle was produced by this suite's files, then evaluates the recorded transcript again and derives the suite, specification, scenario set, fixture, declaration, result, summary and claim fields to compare them. What was observed or declared stays self-attested: the transcript responses, the declared capabilities, the fixture acknowledgement, whether diagnostic mode was requested for a full run, and the run's time, command and environment. It is not a signature; it does not detect an adapter that lies or a bundle whose transcript and declaration were rewritten consistently. Signing belongs with a certification program, not this suite. The bundle is self-attested.
 
 ## 9. What a default bundle does not contain
 

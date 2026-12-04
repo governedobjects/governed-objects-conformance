@@ -65,7 +65,7 @@ class PrereleaseTests(unittest.TestCase):
                 self.assertEqual(verify_bundle(Path(tmp) / "out", root), [])
 
     def test_real_suite_version_is_the_release(self):
-        self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.1.0")
+        self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.2.0")
 
 
 class ImplementationVersionTests(unittest.TestCase):
@@ -121,7 +121,7 @@ class ClaimTextNamesUntestedTests(unittest.TestCase):
             self.assertIn(expected, bundle["claim_text"])
             self.assertIn(expected, (out / "latest.md").read_text(encoding="utf-8"))
             self.assertEqual(verify_bundle(out, root), [])
-            self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.1.0")
+            self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.2.0")
 
     def test_report_names_them_even_when_the_bundle_supports_no_claim(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -283,7 +283,7 @@ class EmptyAssertionTests(unittest.TestCase):
             _, b = self._bundle(tmp, "harness_clock")
             r = b["results"]["D22-CS4-003"]
             self.assertEqual(r["status"], "NOT EXECUTABLE")
-            self.assertTrue(any("planned for suite 0.2.0" in n for n in r["notes"]), r["notes"])
+            self.assertTrue(any("planned for a later suite version" in n for n in r["notes"]), r["notes"])
 
     def test_reason_is_the_same_without_any_declaration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -291,7 +291,7 @@ class EmptyAssertionTests(unittest.TestCase):
             for sid in ("D22-CON-001", "D22-CS4-003"):
                 r = b["results"][sid]
                 self.assertEqual(r["status"], "NOT EXECUTABLE")
-                self.assertTrue(any("does not yet test this scenario" in n and "0.2.0" in n for n in r["notes"]), r["notes"])
+                self.assertTrue(any("does not yet test this scenario" in n and "planned for a later suite version" in n for n in r["notes"]), r["notes"])
 
     def test_concurrent_invocation_declared_is_not_executable_not_adapter_error(self):
         with tempfile.TemporaryDirectory() as tmp:

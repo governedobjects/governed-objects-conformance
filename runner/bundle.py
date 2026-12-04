@@ -11,20 +11,28 @@ the transcripts. It is self-attested: the suite does not certify anything.
 ``claim_supporting`` is true only for a complete, non-diagnostic run of an unmodified
 release of the suite, with a complete adapter declaration, acknowledged fixture
 definitions and no FAIL or ADAPTER-ERROR. A pre-release suite version never supports a
-claim."""
+claim.
+
+``verify_bundle`` derives every claim-relevant field again, from this suite's files, the
+declared capabilities and the recorded transcript, and compares. What the adapter and the
+runner observed stays self-attested."""
 
 from __future__ import annotations
 
+import copy
 import json
 import platform
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from runner import suite
-from runner.declaration import claimed_capabilities, version_problem
-from runner.privacy import WORKDIR_LABEL, Redactor, environment_block
+from runner.adapter_client import PROTOCOL_ERROR
+from runner.declaration import claimed_capabilities, extract_declaration, version_problem
+from runner.privacy import ABS_PATH_LABEL, WORKDIR_LABEL, Redactor, environment_block
+from runner.revisions import load_manifest
 from runner.d22.engine import (
     ADAPTER_ERROR,
     FAIL,
@@ -34,6 +42,8 @@ from runner.d22.engine import (
     NOT_EXECUTABLE_SUITE,
     PASS,
     STATUSES,
+    load_draft22_scenarios,
+    run_d22_scenario,
 )
 from runner.d22.report import adapter_counts, scenario_class
 
@@ -95,7 +105,7 @@ def not_executed_statement(version: str, suite_ids: list[str], adapter_ids: list
     """Claim text naming untested mandatory scenarios, worded differently by cause (IR-003):
     suite-caused (no executable assertions yet) versus adapter-caused (the adapter did not
     declare a capability the scenario needs), for example
-    "Not executed by suite 0.1.0: D22-CON-001, D22-CS4-003."."""
+    "Not executed by suite 0.2.0: D22-CON-001, D22-CS4-003."."""
     parts = []
     if suite_ids:
         parts.append(f"Not executed by suite {version}: {', '.join(suite_ids)}.")
@@ -106,6 +116,88 @@ def not_executed_statement(version: str, suite_ids: list[str], adapter_ids: list
             + "."
         )
     return " ".join(parts) if parts else None
+
+
+def claim_blockers(
+    *,
+    diagnostic_requested: bool,
+    complete_scenario_set: bool,
+    declaration_problems: list[str],
+    acknowledged: bool,
+    integrity: dict[str, Any],
+    version: str,
+    implementation: dict[str, Any],
+    summary: dict[str, Any],
+    results: dict[str, Any],
+) -> list[str]:
+    """Why a run cannot support a claim; empty means it can."""
+    blockers: list[str] = []
+    if diagnostic_requested:
+        blockers.append("diagnostic mode requested")
+    if not complete_scenario_set:
+        blockers.append("not every Core scenario was selected")
+    if declaration_problems:
+        blockers.append("adapter declaration incomplete: " + "; ".join(declaration_problems))
+    if not acknowledged:
+        blockers.append("adapter did not acknowledge the suite fixture definitions")
+    if integrity["status"] != "verified":
+        blockers.append(f"suite integrity {integrity['status']}: " + "; ".join(integrity["differences"][:5]))
+    if suite.is_prerelease(version):
+        blockers.append(f"suite version {version} is a pre-release")
+    problem = version_problem(implementation.get("version"))
+    if problem:
+        blockers.append(problem)
+    desynchronized = sorted(
+        sid for sid, r in results.items()
+        if r["status"] == ADAPTER_ERROR and any(PROTOCOL_ERROR in note for note in r["notes"])
+    )
+    if desynchronized:
+        blockers.append("adapter protocol error: " + ", ".join(desynchronized))
+    if summary["claim_blockers_in_results"]:
+        blockers.append("FAIL or ADAPTER-ERROR results: " + ", ".join(summary["claim_blockers_in_results"]))
+    if summary["adapter_caused_not_executable_blockers"]:
+        blockers.append(
+            "mandatory scenarios not executed because the adapter did not declare a required capability: "
+            + ", ".join(summary["adapter_caused_not_executable_blockers"])
+        )
+    return blockers
+
+
+def build_claim_text(
+    *,
+    implementation: dict[str, Any],
+    version: str,
+    manifest: dict[str, Any],
+    statement: str | None,
+    capabilities: dict[str, Any],
+    profiles: list[str],
+    results: dict[str, Any],
+) -> str:
+    """Wording for a claim. It also names what the claim does not cover: SHOULD deviations
+    and declared optional profiles, none of which this Core suite tests."""
+    claimed = claimed_capabilities(capabilities)
+    parts = [
+        f"{implementation['name']} {implementation['version']} passes the Governed Objects Conformance Suite "
+        f"{version} for {manifest['spec_version']} {manifest['spec_revision_label']} {manifest['profile_scope']} "
+        "(self-attested; not certified)."
+    ]
+    if statement:
+        parts.append(statement)
+    parts.append("Conditional capabilities claimed: " + (", ".join(claimed) if claimed else "none") + ".")
+    deviations = sorted(sid for sid, r in results.items() if r["should_deviations"])
+    if deviations:
+        parts.append(f"SHOULD deviations: {', '.join(deviations)}.")
+    if profiles:
+        # Quoted: profile names are adapter-supplied free text.
+        names = ", ".join(json.dumps(p, ensure_ascii=False) for p in profiles)
+        parts.append(f"Profiles declared but not tested by this suite: {names}.")
+    return " ".join(parts)
+
+
+def bundle_label(claim_supporting: bool, diagnostic: bool) -> str | None:
+    if claim_supporting:
+        return None
+    return DIAGNOSTIC_LABEL if diagnostic else "NOT CLAIM-SUPPORTING: see claim_support_blockers."
 
 
 def body_digest(bundle: dict[str, Any]) -> str:
@@ -151,40 +243,34 @@ def build_bundle(
     transcript_text = "\n".join(lines) + "\n"
 
     summary = _summary(scenarios, per)
-    blockers: list[str] = []
-    if diagnostic_requested:
-        blockers.append("diagnostic mode requested")
-    if not complete_scenario_set:
-        blockers.append("not every Core scenario was selected")
-    if adapter["declaration_problems"]:
-        blockers.append("adapter declaration incomplete: " + "; ".join(adapter["declaration_problems"]))
-    if not fixtures["acknowledged"]:
-        blockers.append("adapter did not acknowledge the suite fixture definitions")
-    if integrity["status"] != "verified":
-        blockers.append(f"suite integrity {integrity['status']}: " + "; ".join(integrity["differences"][:5]))
-    if suite.is_prerelease(version):
-        blockers.append(f"suite version {version} is a pre-release")
     impl = adapter["declaration"]["implementation"]
-    problem = version_problem(impl.get("version"))
-    if problem:
-        blockers.append(problem)
-    if summary["claim_blockers_in_results"]:
-        blockers.append("FAIL or ADAPTER-ERROR results: " + ", ".join(summary["claim_blockers_in_results"]))
-    if summary["adapter_caused_not_executable_blockers"]:
-        blockers.append(
-            "mandatory scenarios not executed because the adapter did not declare a required capability: "
-            + ", ".join(summary["adapter_caused_not_executable_blockers"])
-        )
+    blockers = claim_blockers(
+        diagnostic_requested=diagnostic_requested,
+        complete_scenario_set=complete_scenario_set,
+        declaration_problems=adapter["declaration_problems"],
+        acknowledged=fixtures["acknowledged"],
+        integrity=integrity,
+        version=version,
+        implementation=impl,
+        summary=summary,
+        results=per,
+    )
     claim_supporting = not blockers
-    not_executed_suite = not_executed_mandatory_by_cause(scenarios, per, NOT_EXECUTABLE_SUITE)
-    not_executed_adapter = not_executed_mandatory_by_cause(scenarios, per, NOT_EXECUTABLE_ADAPTER)
-    statement = not_executed_statement(version, not_executed_suite, not_executed_adapter)
-    claimed_caps = claimed_capabilities(adapter["capabilities"])
-    caps_clause = "Conditional capabilities claimed: " + (", ".join(claimed_caps) if claimed_caps else "none") + "."
+    statement = not_executed_statement(
+        version,
+        not_executed_mandatory_by_cause(scenarios, per, NOT_EXECUTABLE_SUITE),
+        not_executed_mandatory_by_cause(scenarios, per, NOT_EXECUTABLE_ADAPTER),
+    )
     claim_text = (
-        f"{impl['name']} {impl['version']} passes the Governed Objects Conformance Suite {version} for "
-        f"{manifest['spec_version']} {manifest['spec_revision_label']} {manifest['profile_scope']} "
-        "(self-attested; not certified)." + (f" {statement}" if statement else "") + f" {caps_clause}"
+        build_claim_text(
+            implementation=impl,
+            version=version,
+            manifest=manifest,
+            statement=statement,
+            capabilities=adapter["capabilities"],
+            profiles=adapter["declaration"]["profiles_claimed"],
+            results=per,
+        )
         if claim_supporting
         else None
     )
@@ -194,8 +280,7 @@ def build_bundle(
         "mode": "diagnostic" if (diagnostic_requested or not complete_scenario_set) else "full",
         "claim_supporting": claim_supporting,
         "claim_support_blockers": blockers,
-        "label": None if claim_supporting else DIAGNOSTIC_LABEL if (diagnostic_requested or not complete_scenario_set) else
-        "NOT CLAIM-SUPPORTING: see claim_support_blockers.",
+        "label": bundle_label(claim_supporting, diagnostic_requested or not complete_scenario_set),
         "claim_text": claim_text,
         "not_executed_statement": statement,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -259,9 +344,74 @@ def write_bundle(bundle: dict[str, Any], transcript_text: str, out: Path) -> Non
     (out / BUNDLE_FILE).write_text(json.dumps(bundle, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
 
 
+class _TranscriptReplay:
+    """Answers the scenario engine from one recorded transcript line."""
+
+    def __init__(self, capabilities: dict[str, Any], steps: list[dict[str, Any]]):
+        self.capabilities = capabilities
+        self.steps = steps
+        self.used = 0
+        self.differs = False
+
+    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.used >= len(self.steps):
+            self.differs = True
+            raise ValueError("the transcript has no further step")
+        step = self.steps[self.used]
+        self.used += 1
+        if not _same_request(payload, step["request"]):
+            self.differs = True
+        return copy.deepcopy(step["response"])
+
+
+_REDACTION = re.compile("(" + re.escape(ABS_PATH_LABEL) + "|<local>)")
+
+
+def _same_request(sent: Any, recorded: Any) -> bool:
+    """Whether a recorded request is the one the scenario produces. A redaction label in the
+    recorded copy stands for the text it replaced. (Evaluation uses ``sent``, never the copy.)"""
+    if isinstance(sent, dict) and isinstance(recorded, dict):
+        return sent.keys() == recorded.keys() and all(_same_request(v, recorded[k]) for k, v in sent.items())
+    if isinstance(sent, list) and isinstance(recorded, list):
+        return len(sent) == len(recorded) and all(map(_same_request, sent, recorded))
+    if isinstance(sent, str) and isinstance(recorded, str) and _REDACTION.search(recorded):
+        pattern = "".join(".+" if _REDACTION.fullmatch(p) else re.escape(p) for p in _REDACTION.split(recorded))
+        return re.fullmatch(pattern, sent, re.S) is not None
+    return suite.canonical_json(sent) == suite.canonical_json(recorded)
+
+
+def _replay(
+    scenario: dict[str, Any], row: dict[str, Any], result: dict[str, Any], capabilities: dict[str, Any], comparison: str
+) -> tuple[str | None, list[str]]:
+    """Evaluate a recorded scenario again. Returns (not-executable cause, problems)."""
+    sid = scenario["id"]
+    client = _TranscriptReplay(capabilities, row["steps"])
+    outcome = run_d22_scenario(client, scenario, relationship_comparison=comparison)
+    problems = []
+    if client.differs or client.used != len(row["steps"]) or [
+        (s["name"], s["op"]) for s in outcome.steps
+    ] != [(s["name"], s["op"]) for s in row["steps"]]:
+        problems.append(f"{sid}: transcript steps differ from the steps the scenario sends")
+    if outcome.status != result["status"]:
+        problems.append(f"{sid}: recorded status {result['status']}, but the transcript evaluates to {outcome.status}")
+    # Messages are compared by number: the order of values inside one message can vary.
+    for key, derived in (("must_failures", outcome.must_failures), ("should_deviations", outcome.should_deviations)):
+        if len(result[key]) != len(derived):
+            problems.append(f"{sid}: recorded {key} differ from what the transcript evaluates to")
+    return outcome.not_executable_cause, problems
+
+
 def verify_bundle(out: Path, root: Path) -> list[str]:
-    """Return the list of problems; empty means the bundle is internally consistent and
-    was produced by this exact, unmodified suite."""
+    """Return the list of problems; empty means the bundle is internally consistent, its
+    claim-relevant fields follow from its transcript and declared capabilities, and it was
+    produced by this exact suite."""
+    try:
+        return _verify(out, root)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        return [f"malformed bundle or transcript: {type(exc).__name__}: {exc}"]
+
+
+def _verify(out: Path, root: Path) -> list[str]:
     problems: list[str] = []
     try:
         bundle = json.loads((out / BUNDLE_FILE).read_text(encoding="utf-8"))
@@ -271,15 +421,21 @@ def verify_bundle(out: Path, root: Path) -> list[str]:
         problems.append(f"unknown bundle_format {bundle.get('bundle_format')!r}")
     if bundle.get("integrity", {}).get("bundle_body_sha256") != body_digest(bundle):
         problems.append("bundle body hash mismatch: the bundle was edited after it was written")
+    if bundle["transcripts"]["file"] != TRANSCRIPT_FILE:
+        problems.append(f"transcript file is not {TRANSCRIPT_FILE}")
     try:
-        raw = (out / bundle["transcripts"]["file"]).read_bytes()
-    except (OSError, KeyError) as exc:
+        raw = (out / TRANSCRIPT_FILE).read_bytes()
+    except OSError as exc:
         return problems + [f"cannot read transcripts: {exc}"]
     if suite.sha256_bytes(raw) != bundle["transcripts"]["sha256"]:
         problems.append("transcript file hash mismatch")
     seen: dict[str, str] = {}
+    rows: dict[str, dict[str, Any]] = {}
     for line in raw.decode("utf-8").splitlines():
         row = json.loads(line)
+        if row["scenario"] in rows:
+            problems.append(f"transcript repeats {row['scenario']}")
+        rows[row["scenario"]] = row
         seen[row["scenario"]] = row["status"]
         if suite.sha256_bytes(line.encode("utf-8")) != bundle["transcripts"]["scenario_line_sha256"].get(row["scenario"]):
             problems.append(f"transcript line hash mismatch for {row['scenario']}")
@@ -319,11 +475,119 @@ def verify_bundle(out: Path, root: Path) -> list[str]:
         problems.append(f"bundle suite version {bundle['suite']['version']} != this suite {suite.read_version(root)}")
     if bundle["suite"]["integrity"]["live_sha256"] != live["live_sha256"]:
         problems.append("suite files differ from those that produced the bundle (suite hash mismatch)")
-    from runner.revisions import load_manifest
-
     manifest = load_manifest(root, bundle["spec"]["revision"])
     if bundle["scenario_manifest"]["scenario_set_sha256"] != suite.scenario_set_digest(root, manifest)["sha256"]:
         problems.append("scenario set differs from the one that produced the bundle")
+    return problems + _derived_problems(bundle, rows, root, manifest, live)
+
+
+def _derived_problems(
+    bundle: dict[str, Any],
+    rows: dict[str, dict[str, Any]],
+    root: Path,
+    manifest: dict[str, Any],
+    integrity: dict[str, Any],
+) -> list[str]:
+    """Derive the claim-relevant fields again and compare them with the recorded ones."""
+    problems: list[str] = []
+
+    def expect(name: str, recorded: Any, derived: Any) -> None:
+        if suite.canonical_json(recorded) != suite.canonical_json(derived):
+            problems.append(f"{name} differs from what this suite derives")
+
+    version = suite.read_version(root)
+    expect("attestation", bundle["attestation"],
+           {"kind": "self-attested", "certification": "none", "statement": ATTESTATION})
+    expect("suite", bundle["suite"], {
+        "name": suite.read_suite(root)["name"],
+        "version": version,
+        "version_source": "VERSION",
+        "prerelease": suite.is_prerelease(version),
+        "integrity": integrity,
+    })
+    expect("spec", bundle["spec"], {
+        "version": manifest["spec_version"],
+        "revision": manifest["spec_revision_label"],
+        "profile_scope": manifest["profile_scope"],
+    })
+    all_scenarios = load_draft22_scenarios(root, manifest)
+    results = bundle["results"]
+    scenarios = [s for s in all_scenarios if s["id"] in results]
+    if len(scenarios) != len(results) or set(rows) != set(results):
+        return problems + ["results name scenarios this suite or the transcript does not have"]
+    complete = len(scenarios) == len(all_scenarios)
+    expect("scenario_manifest", bundle["scenario_manifest"], {
+        "path": manifest["manifest_path"],
+        "scenario_count": len(scenarios),
+        **{f"scenario_set_{k}": v for k, v in suite.scenario_set_digest(root, manifest).items()},
+    })
+    definition, fixtures_sha = suite.load_fixtures(root)
+    fixtures = bundle["fixtures"]
+    acknowledged = fixtures["acknowledged"]
+    expect("fixtures", fixtures, {
+        "sha256": fixtures_sha,
+        "fixtures_version": definition.get("fixtures_version"),
+        "types": sorted(definition["types"]),
+        "acknowledged": acknowledged is True,
+    })
+    adapter = bundle["adapter"]
+    capabilities = adapter["capabilities_verbatim"]
+    declaration, declaration_problems = extract_declaration(capabilities, manifest)
+    expect("adapter.declaration", adapter["declaration"], declaration)
+    expect("adapter.declaration_problems", adapter["declaration_problems"], declaration_problems)
+    expect("adapter.declaration_valid", adapter["declaration_valid"], not declaration_problems)
+
+    per: dict[str, Any] = {}
+    comparison = manifest.get("relationship_comparison", "set_with_uniqueness")
+    for scenario in scenarios:
+        sid = scenario["id"]
+        result = results[sid]
+        expect(f"{sid}: class", result["class"], scenario_class(scenario))
+        cause = None
+        # An ADAPTER-ERROR has no complete transcript to evaluate; it can never support a claim.
+        if result["status"] != ADAPTER_ERROR:
+            cause, found = _replay(scenario, rows[sid], result, capabilities, comparison)
+            problems += found
+        per[sid] = {**result, "not_executable_cause": cause}
+    summary = _summary(scenarios, per)
+    expect("summary", bundle["summary"], summary)
+
+    mode = bundle["mode"]
+    requested = mode != "full" and (complete or "diagnostic mode requested" in bundle["claim_support_blockers"])
+    diagnostic = requested or not complete
+    expect("mode", mode, "diagnostic" if diagnostic else "full")
+    blockers = claim_blockers(
+        diagnostic_requested=requested,
+        complete_scenario_set=complete,
+        declaration_problems=declaration_problems,
+        acknowledged=acknowledged is True,
+        integrity=integrity,
+        version=version,
+        implementation=declaration["implementation"],
+        summary=summary,
+        results=per,
+    )
+    expect("claim_support_blockers", bundle["claim_support_blockers"], blockers)
+    expect("claim_supporting", bundle["claim_supporting"], not blockers)
+    expect("label", bundle["label"], bundle_label(not blockers, diagnostic))
+    statement = not_executed_statement(
+        version,
+        not_executed_mandatory_by_cause(scenarios, per, NOT_EXECUTABLE_SUITE),
+        not_executed_mandatory_by_cause(scenarios, per, NOT_EXECUTABLE_ADAPTER),
+    )
+    expect("not_executed_statement", bundle["not_executed_statement"], statement)
+    claim = None
+    if not blockers:
+        claim = build_claim_text(
+            implementation=declaration["implementation"],
+            version=version,
+            manifest=manifest,
+            statement=statement,
+            capabilities=capabilities,
+            profiles=declaration["profiles_claimed"],
+            results=per,
+        )
+    expect("claim_text", bundle["claim_text"], claim)
     return problems
 
 

@@ -2,22 +2,22 @@
   "algorithm": "sha256",
   "files": {
     "SUITE.json": "8bb305bd11f8bb1f9922da483ac4d93de5725a3c0bcb5ddc1b04800061531d8f",
-    "VERSION": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
+    "VERSION": "1f930dd1f133c1f97a94fe3acb8db34372cf4c01ffdb2b3ff4ca72f9494121e9",
     "fixtures/fixtures.json": "bf826a4b25ec4780ada1749deab3f43ea7b0c7788e725582bb0ebcee933c3a81",
     "protocol/README.md": "49a0bfbbdbe6dae67aeaa84a079b83b3ad49e5301d5aaa7f5f341587bea9944a",
     "protocol/protocol.schema.json": "61e35f6d1ec0c4e569b006127fbbcb57e6dc937efee27724e3c2ea5ab4cfec24",
     "runner/__init__.py": "1c84e019ffd22cdf0eead549901106537fc7d1ddfbde9af84516f135f8269a6e",
     "runner/__main__.py": "53f69eb14285b2355545a7220485c5852dcda3634340dc8dc11ac014f7443503",
-    "runner/adapter_client.py": "331980cc8fdafd7f7bc19cfe2911edc8f79012071b286bf86ec0edcb9e84764b",
-    "runner/bundle.py": "99761f8c0739667d458c49106dcf2e71823c3e81e996151f436fbdaa9e8e5025",
+    "runner/adapter_client.py": "18caac28c128d27401192090a829d5c71215d536ff0df891ff34ef51fc3feaba",
+    "runner/bundle.py": "30d4e00768951909ebdcb399abc0e39d8395ba2330ab9dee4ecf1223bc2f8f37",
     "runner/d22/__init__.py": "53a2af9df58e90f346edeeab12cea1b5e288e875556af165c96a11064da27c11",
-    "runner/d22/cli.py": "cc6df998a2d32b0645e324aa242193951f7f665a037a108a5fc42821688402b5",
-    "runner/d22/engine.py": "f2cbd02a6ac905950d1c8715e2beeb77dc43ad7d8d636b1fe4b2ac512ec97d7f",
+    "runner/d22/cli.py": "0db7c3cab55fa1445591781d3fbfccdadac4c79d4d1339f30109c60947184777",
+    "runner/d22/engine.py": "fde940ed3d6586ef2038953070d206e85cede422e271e65c07874524f03a7d7c",
     "runner/d22/referee.py": "cd9d5c598188aee998a658adfffa98c91272161754d017e1d149b2c11974eee3",
     "runner/d22/report.py": "cee6434cb37f196ed8daa276d0a3706dddf8413b5d8487931fb26bcfcfdd793d",
     "runner/declaration.py": "b4201fc15e4a082675f193efa3cb5ee84b43c27e655b7eff007318a53604f8c5",
     "runner/engine.py": "c32702e77db9fe14a0d1dcdc0eec7a105afba2c0dcbf927fb3e241b1fb4eae5d",
-    "runner/privacy.py": "4d8d9b94f818c0ea73701ef182f58809ceddcc46f94a734db65256947c6e67b7",
+    "runner/privacy.py": "d9cee2a80a64f6c9535ab52bedcb4d90fa1668f6c82248e00e5fe28bc0480e44",
     "runner/revisions.py": "adbf2bd8a7acbe23299f47ede067dfbd5081b28e0c827710cb34b0786c1288cb",
     "runner/suite.py": "16abaf0a1fdfa6ca8043551d014d9ffb18c5382664e69ead86c12e4b0675fa6a",
     "scenarios/core/authorization/C-AUTH-001.json": "b141b7ae0892bb9ffe8dd934281d819a231fa731c111ebf60e3bec837e6d21db",
@@ -103,6 +103,6 @@
     "scenarios/draft2.2/requirements.json": "6cbc4555e75fac5bd872e99ca5d37741bd28a413b3b119e69a0e3b108ddb7fe4",
     "scenarios/manifests/draft2.2.json": "d42fb656590bc489cdf062581627d308245694036ef8b8ea1b72fb2707009b03"
   },
-  "sha256": "20d884ce753c7b6ac6b34ca197b4b39ea56b034a2287a97d786ba5f15f63385a",
-  "suite_version": "0.1.0"
+  "sha256": "54a2e4350cdf249f83630b300634ee6db51375386a724545c5edad0c7ff014d5",
+  "suite_version": "0.2.0"
 }

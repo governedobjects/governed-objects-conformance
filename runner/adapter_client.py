@@ -22,6 +22,18 @@ from typing import Any
 # longer startup timeout because an adapter may have to build or load before it can answer.
 DEFAULT_REQUEST_TIMEOUT = 30.0
 DEFAULT_STARTUP_TIMEOUT = 300.0
+# The normalized outcomes of protocol/protocol.schema.json.
+OUTCOMES = (
+    "ACCEPTED",
+    "AUTHORIZATION_DENIED",
+    "SEMANTICALLY_INVALID",
+    "CONFLICT",
+    "REFUSED",
+    "UNMAPPABLE",
+    "UNCLASSIFIED",
+)
+# Starts every protocol-error message; the results bundle recognizes it in scenario notes.
+PROTOCOL_ERROR = "adapter protocol error"
 
 
 class AdapterError(RuntimeError):
@@ -30,6 +42,26 @@ class AdapterError(RuntimeError):
 
 class AdapterTimeout(AdapterError):
     """The adapter did not answer within the timeout; its process was terminated."""
+
+
+class AdapterProtocolError(AdapterError):
+    """A response was not a well-formed answer to the request just sent; the process was
+    terminated, because nothing further it wrote could be attributed safely."""
+
+
+def envelope_problem(response: Any, request_id: str) -> str | None:
+    """Why ``response`` is not an answer to the request ``request_id``, or None."""
+    if not isinstance(response, dict):
+        return "the response is not a JSON object"
+    echoed = response.get("id")
+    if not isinstance(echoed, str) or echoed != request_id:
+        return f"the response id {echoed!r:.80} does not echo the request id {request_id!r}"
+    if not isinstance(response.get("ok"), bool):
+        return "the response field 'ok' is not a boolean"
+    # A request the adapter could not carry out (ok false) is an ADAPTER-ERROR whatever else it says.
+    if response["ok"] and response.get("outcome") not in OUTCOMES:
+        return f"the response outcome {response.get('outcome')!r:.80} is not a protocol outcome"
+    return None
 
 
 class AdapterClient:
@@ -52,6 +84,7 @@ class AdapterClient:
         self.startup_timeout = startup_timeout
         self._counter = 0
         self.capabilities: dict[str, Any] = {}
+        self.protocol_errors: list[str] = []
         self._start()
 
     def _start(self) -> None:
@@ -122,6 +155,12 @@ class AdapterClient:
         self._stderr.seek(0)
         return self._stderr.read().decode("utf-8", "replace")[-limit:]
 
+    def _protocol_error(self, op: Any, problem: str) -> AdapterProtocolError:
+        message = f"{PROTOCOL_ERROR} ({self.name}, {op!r}): {problem}; process terminated"
+        self.protocol_errors.append(message)
+        self._terminate()
+        return AdapterProtocolError(message)
+
     def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._counter += 1
         payload = dict(payload)
@@ -146,9 +185,13 @@ class AdapterClient:
         if not line:
             raise AdapterError(f"adapter {self.name} closed stdout; stderr: {self.stderr_tail()}")
         try:
-            return json.loads(line)
+            response = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise AdapterError(f"adapter {self.name} sent a non-JSON line: {line[:200]!r}") from exc
+            raise self._protocol_error(payload.get("op"), f"non-JSON line {line[:200]!r}") from exc
+        problem = envelope_problem(response, payload["id"])
+        if problem:
+            raise self._protocol_error(payload.get("op"), problem)
+        return response
 
     def close(self) -> None:
         if self._proc.stdin:

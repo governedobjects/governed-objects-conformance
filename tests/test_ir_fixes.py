@@ -71,7 +71,7 @@ class ClaimRuleTests(unittest.TestCase):
                     )
 
     def test_suite_caused_not_executable_does_not_block_a_claim(self):
-        # D22-CON-001 and D22-CS4-003 define no assertions (planned for 0.2.0): suite-caused,
+        # D22-CON-001 and D22-CS4-003 define no assertions (planned for a later suite version): suite-caused,
         # not adapter-caused, so they must not appear among the adapter-caused blockers.
         with tempfile.TemporaryDirectory() as tmp:
             root = _copy_suite(Path(tmp) / "suite", "1.0.0")

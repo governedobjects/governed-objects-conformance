@@ -165,9 +165,10 @@ def applicability(scenario: dict[str, Any], caps: dict[str, Any]) -> tuple[str |
 
 
 def supplied_by_requester(record: dict[str, Any]) -> dict[str, Any]:
-    """Content the requester supplied: the scenario request and the exact
-    native request the adapter passed to the runtime API."""
-    return {"request": record["request"], "native_request": record["response"].get("native_request")}
+    """Content the requester supplied: only what the runner itself sent. Nothing in
+    the adapter's response (``native_request`` included, which is recorded in the
+    transcript for diagnostics only) can exempt a value from a check."""
+    return {"request": record["request"]}
 
 
 def token_grammar(caps: dict[str, Any]) -> str | None:
@@ -195,7 +196,7 @@ def run_d22_scenario(
         out = ScenarioOutcome(sid, NOT_EXECUTABLE)
         out.not_executable_cause = NOT_EXECUTABLE_SUITE
         out.notes.append(
-            "the suite does not yet test this scenario (it defines no assertions); planned for suite 0.2.0"
+            "the suite does not yet test this scenario (it defines no assertions); planned for a later suite version"
         )
         return out
     if gate:
@@ -367,6 +368,13 @@ def _evaluate(
                 protected["tokens"].add(int(literal))
             else:
                 protected["strings"].add(literal)
+        # The runner sends this adapter-declared token as a precondition. It is only
+        # requester content if the declaration is true; a real Object Version is not.
+        never_issued = referee.as_token(ctx["caps"].get("never_issued_version_token"))
+        if never_issued is not None and str(never_issued) in {str(t) for t in protected["tokens"]}:
+            return False, (
+                f"capabilities.never_issued_version_token {never_issued!r} is an Object Version of a protected object"
+            ), None
         leaks: list[str] = []
         observed: list[dict[str, Any]] = []
         for s in spec["steps"]:

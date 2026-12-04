@@ -17,8 +17,13 @@ from runner.bundle import build_bundle, write_bundle
 from runner.d22.engine import ADAPTER_ERROR, ScenarioOutcome, load_draft22_scenarios, run_d22_scenario
 from runner.d22.report import write_reports
 from runner.declaration import extract_declaration
+from runner.privacy import Redactor
 
 RESULT_KEY = "adapter"
+
+
+def redact_errors(errors: list[str], include_local_detail: bool) -> list[str]:
+    return Redactor(enabled=not include_local_detail).apply(errors)
 
 
 def run_draft22(repo_root: Path, manifest: dict[str, Any], args: argparse.Namespace) -> Path:
@@ -143,4 +148,7 @@ def run_draft22(repo_root: Path, manifest: dict[str, Any], args: argparse.Namesp
 
         print(LOCAL_DETAIL_WARNING)
     print(f"Claim supporting: {bundle['claim_supporting']}" + ("" if bundle["claim_supporting"] else f" ({'; '.join(bundle['claim_support_blockers'])})"))
+    if client.protocol_errors:
+        # The bundle and reports are kept as evidence, but the run itself has failed.
+        raise SystemExit("run failed: " + "; ".join(redact_errors(client.protocol_errors, include_local_detail)))
     return output_dir
