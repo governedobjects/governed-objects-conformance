@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Brafford Labs, LLC
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  suite:
+    name: Self-tests and integrity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The hashes in tests/requirements-test.txt cover Linux x86-64, CPython 3.12.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Suite files match SUITE-MANIFEST.json
+        run: |
+          python -B - <<'PY'
+          from runner import suite
+          result = suite.check_integrity(suite.suite_root())
+          print(result["status"], result["live_sha256"])
+          for line in result.get("differences", []):
+              print(" ", line)
+          ok = result["status"] == "verified" and result["live_sha256"] == result["recorded_sha256"]
+          raise SystemExit(0 if ok else 1)
+          PY
+
+      # -S leaves site-packages off the path, so a third-party import fails. The
+      # source scan also covers imports made inside functions.
+      - name: Runner needs no third-party packages
+        run: |
+          python -S -B - <<'PY'
+          import ast, importlib, pathlib, sys
+          allowed = set(sys.stdlib_module_names) | {"runner"}
+          bad, modules = [], []
+          for path in sorted(pathlib.Path("runner").rglob("*.py")):
+              parts = path.with_suffix("").parts
+              modules.append(".".join(parts[:-1] if parts[-1] == "__init__" else parts))
+              for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path))):
+                  if isinstance(node, ast.Import):
+                      names = [alias.name for alias in node.names]
+                  elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                      names = [node.module]
+                  else:
+                      continue
+                  bad += [f"{path}:{node.lineno}: {n}" for n in names if n.split(".")[0] not in allowed]
+          if bad or not modules:
+              raise SystemExit("\n".join(bad) or "no runner modules found")
+          for name in modules:
+              importlib.import_module(name)
+          print(f"imported {len(modules)} runner modules")
+          PY
+          python -S -B -m runner --help > /dev/null
+
+      - name: Install the test-only dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --disable-pip-version-check \
+            --require-hashes --only-binary=:all: -r tests/requirements-test.txt
+
+      - name: Self-tests
+        env:
+          REQUIRE_HYPOTHESIS: "1"
+        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests'

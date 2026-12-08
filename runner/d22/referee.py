@@ -17,7 +17,11 @@ a populated value are four different observations.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
+from math import comb
 from typing import Any, Iterator
+
+from runner.d22 import work
 
 _ABSENT = object()
 
@@ -38,9 +42,13 @@ _VOLATILE = _Mask("<volatile>")
 _CANONICAL_INTEGER = re.compile(r"-?(0|[1-9][0-9]{0,99})")
 
 VERSION_KEY = re.compile(r"^(object|resulting|actual|expected|current|previous|new)?version(highwater)?$")
-_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$")
-_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+# Matched against the whole string, with ASCII digits only.
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?", re.ASCII)
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _MIN_PROTECTED_STRING = 3
+# Work units for preparing one search pattern.
+_PATTERN_COST = 1000
+_PATTERN_CHARACTER_COST = 40
 
 
 def normalize_key(key: str) -> str:
@@ -56,6 +64,7 @@ def walk(value: Any, path: str = "$") -> Iterator[tuple[str, str | None, Any]]:
     if isinstance(value, dict):
         for key, child in value.items():
             child_path = f"{path}.{key}"
+            work.charge(len(child_path) // 4 + 24)
             if isinstance(child, (dict, list)):
                 yield from walk(child, child_path)
             else:
@@ -63,6 +72,7 @@ def walk(value: Any, path: str = "$") -> Iterator[tuple[str, str | None, Any]]:
     elif isinstance(value, list):
         for idx, child in enumerate(value):
             child_path = f"{path}[{idx}]"
+            work.charge(len(child_path) // 4 + 24)
             if isinstance(child, (dict, list)):
                 yield from walk(child, child_path)
             else:
@@ -76,11 +86,25 @@ def walk_keys(value: Any, path: str = "$") -> Iterator[tuple[str, Any]]:
     if isinstance(value, dict):
         for key, child in value.items():
             child_path = f"{path}.{key}"
+            work.charge(len(child_path) // 4 + 24)
             yield child_path, key
             yield from walk_keys(child, child_path)
     elif isinstance(value, list):
         for idx, child in enumerate(value):
-            yield from walk_keys(child, f"{path}[{idx}]")
+            child_path = f"{path}[{idx}]"
+            work.charge(len(child_path) // 4 + 24)
+            yield from walk_keys(child, child_path)
+
+
+def _number(text: str) -> int | None:
+    """The integer ``text`` spells in decimal digits, or None. Other digit-like characters
+    and numbers too long to read are ordinary text."""
+    if not text.isdecimal():
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
 
 
 def scalar_leaves(value: Any) -> set[Any]:
@@ -89,8 +113,10 @@ def scalar_leaves(value: Any) -> set[Any]:
         if leaf is None or isinstance(leaf, bool):
             continue
         out.add(leaf)
-        if isinstance(leaf, str) and leaf.isdigit():
-            out.add(int(leaf))
+        if isinstance(leaf, str):
+            number = _number(leaf)
+            if number is not None:
+                out.add(number)
         elif isinstance(leaf, int):
             out.add(str(leaf))
     return out
@@ -120,8 +146,11 @@ def as_decimal(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.lstrip("-").isdigit():
-        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+        try:
+            return int(value)
+        except ValueError:
+            return None
     return None
 
 
@@ -137,6 +166,10 @@ def fidelity(container: Any, key: str) -> str:
     return "value"
 
 
+# Integers read from text are compared in their decimal spelling: chosen integers can make a
+# set of them slow, and a set of strings cannot be steered that way.
+
+
 # --- protected information --------------------------------------------------
 
 
@@ -148,7 +181,8 @@ def history_of(view: dict[str, Any] | None) -> list[dict[str, Any]]:
 def protected_values(view: dict[str, Any] | None) -> dict[str, set[Any]]:
     """Protected information about the target object (AUTH-DISCLOSE-001):
     current and historical Object Versions, Accepted Canonical State including
-    lifecycle state, Canonical Relationships and Canonical History content."""
+    lifecycle state, Canonical Relationships and Canonical History content. Every text
+    value of the accepted state counts, at any depth."""
     tokens: set[Any] = set()
     strings: set[str] = set()
     history: set[Any] = set()
@@ -165,7 +199,7 @@ def protected_values(view: dict[str, Any] | None) -> dict[str, set[Any]]:
         for key in ("relationship_type", "relationship_target"):
             if isinstance(entry.get(key), str):
                 strings.add(entry[key])
-    for val in (view.get("accepted_state") or {}).values():
+    for _, _, val in walk(view.get("accepted_state") or {}):
         if isinstance(val, str):
             strings.add(val)
     for rel in view.get("relationships") or []:
@@ -204,7 +238,7 @@ def _may_exempt(value: Any, protected: dict[str, set[Any]]) -> bool:
         return False
     own = _spellings(value)
     others = {"tokens": {t for t in protected["tokens"] if t not in own}, "strings": protected["strings"]}
-    return not find_disclosures({"token": value}, others, {})
+    return not holds_protected(value, others)
 
 
 def requester_content(requester_supplied: Any, protected: dict[str, set[Any]] | None = None) -> set[Any]:
@@ -225,73 +259,94 @@ def requester_content(requester_supplied: Any, protected: dict[str, set[Any]] | 
 
 
 def _volatile(leaf: Any) -> bool:
-    return isinstance(leaf, str) and bool(_TIMESTAMP.match(leaf) or _UUID.match(leaf))
+    return isinstance(leaf, str) and bool(_TIMESTAMP.fullmatch(leaf) or _UUID.fullmatch(leaf))
 
 
 def find_disclosures(
     caller_result: Any,
     protected: dict[str, set[Any]],
     requester_supplied: Any,
+    *,
+    mask_volatile: bool = True,
 ) -> list[str]:
     """Return every place a protected value appears in the caller-visible result, as a
     value or as a dictionary key.
 
     Requester-supplied content is not protected (AUTH-DISCLOSE-001), so any
-    value the requester sent is excluded. Numbers match equal tokens; strings
-    match protected tokens and protected strings as whole words."""
+    value the requester sent is excluded. Numbers match equal tokens, a token
+    given as canonical decimal text included; strings match protected tokens and
+    protected strings as whole words. ``mask_volatile`` skips the search inside
+    UUID- and timestamp-shaped strings."""
     supplied = requester_content(requester_supplied, protected)
     tokens = {t for t in protected["tokens"] if t not in supplied and str(t) not in supplied}
-    int_tokens = {t for t in tokens if isinstance(t, int)}
     str_tokens = {t for t in tokens if isinstance(t, str)}
+    spelled = {t for t in str_tokens if _CANONICAL_INTEGER.fullmatch(t)}
+    int_tokens = {str(t) for t in tokens if isinstance(t, int)} | {str(int(t)) for t in spelled}
     strings = {s for s in protected["strings"] if s not in supplied}
+    # Every protected value is searched for in every text, so the work is their product.
+    patterns = len(strings) + len(str_tokens - spelled) + len(int_tokens)
+    length = sum(len(str(value)) for values in (strings, str_tokens - spelled, int_tokens) for value in values)
+    work.charge(patterns * _PATTERN_COST + length * _PATTERN_CHARACTER_COST)
     # Sorted, so that --verify-bundle derives the same message text again.
     word_patterns = [(s, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(s)}(?![A-Za-z0-9_])")) for s in sorted(strings)]
     str_token_patterns = [
-        (t, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])")) for t in sorted(str_tokens)
+        # A token that spells an integer is searched for as that integer, below.
+        (t, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])")) for t in sorted(str_tokens - spelled)
     ]
-    int_token_patterns = [(t, re.compile(rf"(?<![0-9]){t}(?![0-9])")) for t in sorted(int_tokens)]
+    int_token_patterns = [(t, re.compile(rf"(?<![0-9]){t}(?![0-9])")) for t in sorted(int_tokens, key=int)]
     leaks: list[str] = []
     found = [(path, leaf) for path, _, leaf in walk(caller_result)]
     found += [(f"{path} (key)", key) for path, key in walk_keys(caller_result)]
+
+    def report(leak: str) -> None:
+        work.charge(len(leak) // 4 + 8)
+        leaks.append(leak)
+
     for path, leaf in found:
         if leaf is None or isinstance(leaf, bool):
             continue
         if isinstance(leaf, (int, float)):
-            if leaf in int_tokens:
-                leaks.append(f"{path}={leaf!r} (Object Version)")
+            if (isinstance(leaf, int) or leaf.is_integer()) and str(int(leaf)) in int_tokens:
+                report(f"{path}={leaf!r} (Object Version)")
             continue
         if not isinstance(leaf, str) or leaf in supplied:
             continue
         if leaf in str_tokens:
-            leaks.append(f"{path}={leaf!r} (Object Version)")
+            report(f"{path}={leaf!r} (Object Version)")
             continue
-        if _volatile(leaf):
+        if mask_volatile and _volatile(leaf):
             # Only the text search is skipped: equality with a protected value still counts.
             if leaf in strings:
-                leaks.append(f"{path}={leaf!r} (protected value {leaf!r})")
+                report(f"{path}={leaf!r} (protected value {leaf!r})")
             continue
-        if leaf.isdigit() and int(leaf) in int_tokens:
-            leaks.append(f"{path}={leaf!r} (Object Version)")
+        if str(_number(leaf)) in int_tokens:
+            report(f"{path}={leaf!r} (Object Version)")
             continue
+        work.charge(patterns * (len(leaf) // 4 + 16))
         for s, pat in word_patterns:
             if pat.search(leaf):
-                leaks.append(f"{path}={leaf!r} (protected value {s!r})")
+                report(f"{path}={leaf!r} (protected value {s!r})")
         for t, pat in str_token_patterns:
             if pat.search(leaf):
-                leaks.append(f"{path}={leaf!r} (Object Version {t!r} in text)")
+                report(f"{path}={leaf!r} (Object Version {t!r} in text)")
         for t, pat in int_token_patterns:
             if pat.search(leaf):
-                leaks.append(f"{path}={leaf!r} (Object Version {t} in text)")
+                report(f"{path}={leaf!r} (Object Version {t} in text)")
     return leaks
 
 
 def holds_protected(token: Any, protected: dict[str, set[Any]]) -> bool:
     """Whether a token is, or contains, a protected Object Version or string. The token
-    exempts nothing here, itself included, and its shape does not mask it."""
+    exempts nothing here, itself included, a UUID or timestamp shape does not mask what it
+    contains, and a run of digits counts as its number however many zeros lead it."""
     text = str(token)
     if text in {str(t) for t in protected["tokens"]} or text in protected["strings"]:
         return True
-    return bool(find_disclosures({"token": token}, protected, {}))
+    numbers = {str(t) for t in protected["tokens"] if isinstance(t, int)}
+    numbers |= {str(int(t)) for t in protected["tokens"] if isinstance(t, str) and _CANONICAL_INTEGER.fullmatch(t)}
+    if any(str(_number(run)) in numbers for run in re.findall(r"[0-9]+", text)):
+        return True
+    return bool(find_disclosures({"token": token}, protected, {}, mask_volatile=False))
 
 
 # --- outcome and content invariance -----------------------------------------
@@ -334,6 +389,7 @@ def first_difference(left: Any, right: Any, path: str = "$") -> str | None:
         return None
     if isinstance(left, dict) and isinstance(right, dict):
         for key in sorted(set(left) | set(right)):
+            work.charge((len(path) + len(key)) // 4 + 8)
             a = left.get(key, _ABSENT)
             b = right.get(key, _ABSENT)
             if a is _ABSENT or b is _ABSENT:
@@ -348,6 +404,7 @@ def first_difference(left: Any, right: Any, path: str = "$") -> str | None:
         if len(left) != len(right):
             return f"{path}: length {len(left)} vs {len(right)}"
         for idx, (a, b) in enumerate(zip(left, right)):
+            work.charge(len(path) // 4 + 8)
             diff = first_difference(a, b, f"{path}[{idx}]")
             if diff:
                 return diff
@@ -360,6 +417,68 @@ def first_difference(left: Any, right: Any, path: str = "$") -> str | None:
 # --- lineage -----------------------------------------------------------------
 
 
+# A declared grammar is matched against many tokens by the runner and again by the verifier,
+# so it is held to a form whose matching cost is bounded: no groups, a repetition only after a
+# single character or class, few repetitions of variable length, and short tokens.
+GRAMMAR_MAX_LENGTH = 128
+GRAMMAR_MAX_VARIABLE_REPEATS = 3
+GRAMMAR_MAX_COUNT = 128
+MAX_MATCHED_TOKEN_LENGTH = 128
+_GRAMMAR_PIECE = re.compile(
+    r"[\^$|]"
+    r"|(?:\[\^?(?:\\.|[^\\\[\]])+\]|\\[dDwWsS]|\\[^A-Za-z0-9]|[^\\\[\](){}*+?|^$])"
+    r"(?P<repeat>[*+?]|\{(?P<low>[0-9]{1,3})(?P<range>,(?P<high>[0-9]{0,3}))?\})?"
+)
+
+
+def _form_problem(expression: str) -> str | None:
+    if len(expression) > GRAMMAR_MAX_LENGTH:
+        return f"it is longer than {GRAMMAR_MAX_LENGTH} characters"
+    position = variable = 0
+    while position < len(expression):
+        piece = _GRAMMAR_PIECE.match(expression, position)
+        if not piece:
+            return (f"at position {position}: groups, back-references, repeated repetitions and other "
+                    "constructs outside the supported form are not accepted")
+        repeat = piece.group("repeat")
+        if repeat:
+            if repeat in ("*", "+", "?") or piece.group("range") is not None:
+                variable += 1
+            if any(int(n) > GRAMMAR_MAX_COUNT for n in (piece.group("low"), piece.group("high")) if n):
+                return f"a repetition count is over {GRAMMAR_MAX_COUNT}"
+        position = piece.end()
+    if variable > GRAMMAR_MAX_VARIABLE_REPEATS:
+        return f"it has more than {GRAMMAR_MAX_VARIABLE_REPEATS} repetitions of variable length"
+    return None
+
+
+# Work units for any one match, however short.
+_MATCH_COST = 200
+
+
+@lru_cache(maxsize=8)
+def _match_cost(expression: str) -> tuple[int, int]:
+    """(width, variable repetitions) of an accepted expression: what bounds how long matching
+    it can take."""
+    width = variable = position = 0
+    while position < len(expression):
+        piece = _GRAMMAR_PIECE.match(expression, position)
+        repeat = piece.group("repeat")
+        counts = [int(n) for n in (piece.group("low"), piece.group("high")) if n]
+        width += max(counts + [1])
+        if repeat and (repeat in ("*", "+", "?") or piece.group("range") is not None):
+            variable += 1
+        position = piece.end()
+    return width, variable
+
+
+def _matches(pattern: re.Pattern[str], text: str) -> bool:
+    """``pattern.fullmatch``, charged for the most backtracking it could need."""
+    width, variable = _match_cost(pattern.pattern)
+    work.charge(_MATCH_COST + width * comb(len(text) + variable, variable) // 20)
+    return bool(pattern.fullmatch(text))
+
+
 def compile_grammar(grammar: Any) -> tuple[re.Pattern[str] | None, str | None]:
     """The declared ``version_token_grammar`` as (pattern, problem). The expression is the
     text up to the first whitespace; anything after it is commentary."""
@@ -367,8 +486,12 @@ def compile_grammar(grammar: Any) -> tuple[re.Pattern[str] | None, str | None]:
         return None, None
     if not isinstance(grammar, str) or not grammar.split():
         return None, "version_token_grammar must be a non-empty string"
+    expression = grammar.split()[0]
+    problem = _form_problem(expression)
+    if problem:
+        return None, f"version_token_grammar is not a supported expression ({problem})"
     try:
-        return re.compile(grammar.split()[0]), None
+        return re.compile(expression), None
     except (re.error, RecursionError, OverflowError) as exc:
         return None, f"version_token_grammar is not a regular expression ({exc})"
 
@@ -391,7 +514,8 @@ def grammar_violations(responses: list[dict[str, Any]], grammar: Any) -> list[st
             if version is None:  # reported by the lineage check
                 continue
             token = as_token(version)
-            if pattern is None or token is None or not pattern.fullmatch(str(token)):
+            if (pattern is None or token is None or len(str(token)) > MAX_MATCHED_TOKEN_LENGTH
+                    or not _matches(pattern, str(token))):
                 observed[repr(version)] = None
     if not observed:
         return []
@@ -406,7 +530,7 @@ def exposed_versions(
     """Object Versions a result exposes: values under version-bearing keys that
     are in the declared token grammar and were not supplied by the requester."""
     supplied = requester_content(requester_supplied)
-    pattern = re.compile(grammar) if grammar else None
+    pattern = compile_grammar(grammar)[0] if grammar else None
     out: list[tuple[str, int]] = []
     for path, key, leaf in walk(caller_result):
         if key is None or not is_version_key(key):
@@ -414,7 +538,8 @@ def exposed_versions(
         tok = as_token(leaf)
         if tok is None or tok in supplied or str(tok) in supplied:
             continue
-        if pattern is not None and not pattern.fullmatch(str(tok)):
+        # A token too long to match is not excused: it counts as exposed.
+        if pattern is not None and len(str(tok)) <= MAX_MATCHED_TOKEN_LENGTH and not _matches(pattern, str(tok)):
             continue
         out.append((path, tok))
     return out

@@ -8,7 +8,7 @@ An adapter connects the conformance runner to one implementation. This guide is 
 
 An adapter is a program that:
 
-- reads one JSON request per line from standard input and writes exactly one JSON response line per request to standard output;
+- reads one JSON request per line from standard input and writes exactly one JSON response line per request to standard output, and nothing else there;
 - translates each request into calls on your implementation's public API, and translates what the implementation returns into the response shape below;
 - **normalizes but never repairs**: it must not add behavior your implementation lacks (no faked version bumps, no synthetic relationship removal, no invented history), must not hide a deficiency to make a scenario pass, and must not guess a distinction your implementation does not expose. Where a distinction cannot be observed honestly, return `UNMAPPABLE`.
 
@@ -22,9 +22,11 @@ python -m runner --adapter-command "<command line>" [--adapter-cwd DIR] --output
 
 - The command line is split with shell quoting rules and started **without a shell**. Any build step must happen inside the command (a launcher script is the usual way).
 - The runner starts the adapter **once per run** and keeps the process for all scenarios. It starts the process in its own process group so a timeout can end the adapter and anything it started.
-- Standard error is captured for diagnostics (the tail is shown if the adapter fails). Standard output must carry protocol lines only.
+- **Standard output carries protocol messages only.** Send logs, banners, warnings and progress output to standard error, including anything your implementation or its libraries print. A blank line is a message too, and not a valid one.
+- Standard error is captured for diagnostics (the tail is shown if the adapter fails). It is limited in size (section 3).
 - Send one response line per request line, in order. The response `id` must echo the request `id`.
-- Close of standard input means the run is over; exit then.
+- Close of standard input means the run is over; exit then, without writing anything more to standard output. The runner waits 30 seconds for the exit and then ends the process.
+- Runner options must be written in full; abbreviations are not accepted.
 - The runner uses the Python standard library only. Your adapter can be written in any language.
 
 Sequence of a run:
@@ -33,6 +35,8 @@ Sequence of a run:
 2. `reset`, then `define_fixture_types`;
 3. for each scenario: `reset`, `define_fixture_types`, then the scenario's steps;
 4. if any `define_fixture_types` response fails to echo the digest, the bundle is not claim-supporting.
+
+`reset` must answer `ok: true` and `outcome: ACCEPTED`. `define_fixture_types` must answer `ok: true`, `outcome: ACCEPTED` and the digest. At the start of a full run, anything else stops the run; a diagnostic or `--scenario` run continues with the fixtures unacknowledged. Before a scenario, either request answered any other way (a wrong or missing digest included) makes that scenario ADAPTER-ERROR, and its steps are not sent. A `capabilities` response with `ok: false`, at the start or after a restart, stops any run, and no bundle is written.
 
 ## 3. Requests and responses
 
@@ -52,7 +56,7 @@ Every request is a JSON object with `op` and an `id`. Governed operations name a
 | `detach` | Operational-metadata-only operation (conditional on `operational_metadata_ops`) | **`object_id`**, `actor` |
 | `restore` | Restore objects through your implementation's governed restoration path | **`actor`**, **`objects`** |
 | `get_history` / `replay` / `semantic_view` | Observer channel: administrative reads of canonical history, replayed state and the semantic view | **`object_id`** |
-| `set_clock` | Not sent by suite `0.2.1` (see section 6) | **`at`** |
+| `set_clock` | Not sent by suite `0.3.0` (see section 6) | **`at`** |
 
 Notes:
 
@@ -76,7 +80,29 @@ Notes:
 - `semantic_view`, `canonical_history`: the **observer channel** — administrative observations of the stored object, made after the step, never caller-visible. `semantic_view` has `canonical_identity`, `type_identity`, `type_version` (omit or null if not exposed), `object_version` (an opaque token: the runner only compares for equality), `accepted_state`, `relationships` (`source`, `type`, `target`) and `canonical_history_summary` (entries with `effect` of `object_created`, `state_updated`, `lifecycle_transition`, `relationship_added` or `relationship_removed`, plus identity, version, `actor`, `accepted_at`). Read audit records and rejected attempts may be reported separately but are not canonical history.
 - `error`: a string when `ok` is false.
 
+### Message rules and limits
+
+Breaking any of these is a protocol error (section 7).
+
+- Each response line is one JSON object in UTF-8. `NaN`, `Infinity`, numbers too large to represent, integers of more than 4300 digits and unpaired surrogates are not accepted.
+- `semantic_view`, where present and not null, is an object. Its `accepted_state` is an object; its `relationships` and `canonical_history_summary`, and the response's `canonical_history`, are arrays of objects. Null or absent means nothing was observed.
+- Arrays and objects nest at most 64 deep, the response object included.
+
+| Limit | Value |
+| --- | --- |
+| One response line, without its newline | 1 MiB |
+| All response lines of a run, restarts included | 8 MiB |
+| Standard error of one adapter process | 16 MiB |
+| Magnitude of an integer in a response | under 2^64 |
+| Checking work for one scenario | 20 million units |
+
+The work limit covers the checks whose cost can grow faster than the responses: searching rejections for protected values (the number of protected values times the text searched), matching your `version_token_grammar` (more for each variable-length repetition and longer token) and comparing deeply keyed results. A scenario over the limit ends as ADAPTER-ERROR. `--verify-bundle` also refuses a results file or transcript over 32 MiB.
+
+An adapter must also keep reading its standard input: a request it does not accept within the request timeout counts as a timeout. For scale, the adapters of the two first-party runtimes send under 2 MiB in a run, with no line over 5 KiB, nest at most 8 deep and use under 5% of the work limit.
+
 Keep the two channels apart. Disclosure and invariance checks use only `caller_result`; canonical effects and lineage use only the observer channel.
+
+**What counts as protected.** Every text value of the `accepted_state` you report, at any depth, is protected, as are relationship types and targets. The suite's fixtures use distinctive values, so that finding one in a rejection means it leaked. Any further text your implementation keeps in the accepted state is protected too: if it is an ordinary word that also appears in a rejection, the disclosure scenarios fail.
 
 ## 4. Capability and claim declarations (`CONF-CLAIM-001`)
 
@@ -84,20 +110,30 @@ The `capabilities` response is your **self-declaration**. The runner records it 
 
 | Field | Value |
 | --- | --- |
-| `implementation.name` | non-empty string |
-| `implementation.version` | non-empty string; to support a claim it must be a concrete version (see section 8) |
+| `implementation.name` | non-empty string; to support a claim, in the form below |
+| `implementation.version` | non-empty string; to support a claim, a concrete version (section 8) in the form below |
 | `spec_version` | `v0alpha1` |
 | `spec_revision` | `draft2.2` |
 | `core_claimed` | `true` |
 | `profiles_claimed` | list of profile names, possibly empty (the Core suite does not test profiles, and the claim text says so for each one listed) |
 
+A claim quotes the name and version, so a claim-supporting run needs each to be a single word: it begins with an ASCII letter or digit and holds only ASCII letters, digits and `. _ + - / @ :`, with at most 128 characters for the name and 64 for the version. Anything else, spaces included, blocks a claim. The checks apply to the value as the bundle records it: a [redaction label](#9-what-a-default-bundle-does-not-contain) written by default redaction is allowed within the value and counts in full towards the length, and a value that is nothing but labels (for example a version that is only a commit hash) blocks a claim.
+
 An incomplete declaration aborts a full run; a diagnostic run records it and is never claim-supporting. `spec_version` and `spec_revision` must match the target stated in the suite's `SUITE.json`.
 
 The remaining capability fields are **conditional-capability claims**. A conditional scenario runs only when you declare the capability that triggers it; otherwise its result is NOT APPLICABLE. Declare honestly: claiming a capability you do not have produces failures, and omitting one you have produces NOT APPLICABLE results, which are reported as such and never as PASS. The fields (see `$defs/capabilities` for types) include `replay` and `replay_types`, `restoration` and `restorable_types`, `create_with_relationships`, `operational_metadata_ops`, `restart`, `governance_reconfiguration`, `relationship_add`/`relationship_remove`, `mutable_objects`, `unconditional_mutation`, `expected_version_required`, `type_version_exposed`, `semantic_portability_view`, `version_token_grammar`, `object_version_ceiling`, `never_issued_version_token`, `declared_refusals`, `actors`, `harness_clock`, `concurrent_invocation` and free-text `notes`. Each scenario file states its trigger in `applicability`.
 
-`version_token_grammar`, if you declare it, is a regular expression (the text up to the first whitespace). It must match every Object Version the runner observes in your canonical history, or the scenario fails. An unusable expression is a declaration problem.
+`version_token_grammar`, if you declare it, is a regular expression (the text up to the first whitespace). It must match every Object Version the runner observes in your canonical history, or the scenario fails. So that matching it stays cheap, only this form is supported:
 
-`never_issued_version_token` is optional: a token (an integer or a non-empty string; anything else is a declaration problem), in your own grammar, that this run guarantees was never issued for any object. A few scenarios need a precondition value that is neither current nor one your implementation has ever issued; they use this field when you supply it, and fall back to a decimal-integer literal (backward-compatible with a decimal-integer token grammar) when you do not. If your token grammar is not decimal-integer, declare this field or those scenarios cannot be expressed against your adapter. A value that is, or contains, an Object Version or other protected value of an object fails the disclosure scenarios.
+- literal characters, `.`, escapes (`\d`, `\w`, `\s` and their capitals, or an escaped punctuation character) and character classes such as `[1-9]`;
+- after any one of those, optionally `*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`, with counts up to 128; at most three repetitions of variable length (every one but `{n}`) in the whole expression;
+- the anchors `^` and `$`, and `|` between alternatives;
+- no groups, back-references, look-arounds or lazy or possessive repetitions;
+- at most 128 characters. A token longer than 128 characters does not match any grammar.
+
+`^[1-9][0-9]*$` and `^0$|^[1-9][0-9]{0,18}$` are examples. An unsupported or unusable expression is a declaration problem.
+
+`never_issued_version_token` is optional: a token (an integer or a non-empty string; anything else is a declaration problem), in your own grammar, that this run guarantees was never issued for any object. A few scenarios need a precondition value that is neither current nor one your implementation has ever issued; they use this field when you supply it, and fall back to a decimal-integer literal (backward-compatible with a decimal-integer token grammar) when you do not. If your token grammar is not decimal-integer, declare this field or those scenarios cannot be expressed against your adapter. A value that is, or contains, an Object Version or other protected value of an object fails the disclosure scenarios. In particular, it must not contain the digits of an Object Version: a run of digits counts as its number, whatever zeros lead it, so `never-0004` holds version 4.
 
 **Values the runner sends back.** Some requests carry a value taken from one of your responses or declarations, such as an observed `object_version` sent as `expected_version`. In the disclosure checks such a value counts as requester content only for itself and only if it is a single token (an integer or a non-empty string). Unless it is an Object Version in observed history, it is not exempt if it is a protected string or contains another protected value.
 
@@ -130,7 +166,7 @@ These are distinct results and neither is a PASS.
 
 A **mandatory** scenario that is NOT EXECUTABLE does not by itself stop a claim, but it is named in the claim text and in the report (section 8).
 
-**Scenarios with no assertions.** The runner never executes a scenario whose `assert` list is empty: it is recorded as NOT EXECUTABLE, whatever the adapter declares, its steps are not sent to the adapter, and the note says the suite does not yet test it (planned for a later suite version). The rule is generic, not tied to scenario IDs. In suite `0.2.1` it applies to `D22-CON-001` (concurrent invocation) and `D22-CS4-003` (timestamp independence); see [gap-table.md](gap-table.md). Declaring `concurrent_invocation` or `harness_clock` has no effect in `0.2.1`: those scenarios are NOT EXECUTABLE either way, and `set_clock` is never sent.
+**Scenarios with no assertions.** The runner never executes a scenario whose `assert` list is empty: it is recorded as NOT EXECUTABLE, whatever the adapter declares, its steps are not sent to the adapter, and the note says the suite does not yet test it (planned for a later suite version). The rule is generic, not tied to scenario IDs. In suite `0.3.0` it applies to `D22-CON-001` (concurrent invocation) and `D22-CS4-003` (timestamp independence); see [gap-table.md](gap-table.md). Declaring `concurrent_invocation` or `harness_clock` has no effect in `0.3.0`: those scenarios are NOT EXECUTABLE either way, and `set_clock` is never sent.
 
 ## 7. Timeouts
 
@@ -138,7 +174,7 @@ A **mandatory** scenario that is NOT EXECUTABLE does not by itself stop a claim,
 - The first response (to `capabilities`) has `--startup-timeout` seconds (default **300**), so an adapter may build before it answers.
 - A request that does not answer in time is **terminated**: the adapter's process group is killed, the scenario is recorded as **ADAPTER-ERROR** (never PASS or NOT EXECUTABLE), and the runner restarts the adapter for the next scenario. If restarting fails twice in a row, the remaining scenarios are reported as ADAPTER-ERROR.
 - A bundle with ADAPTER-ERROR on any scenario is not claim-supporting.
-- **Protocol errors.** Each response must be a JSON object that echoes the request `id` exactly, has a boolean `ok` and, when `ok` is true, a protocol `outcome`. Otherwise the adapter process is terminated, the scenario is ADAPTER-ERROR, the bundle is not claim-supporting and the run exits with a failure after writing its reports.
+- **Protocol errors.** Each response must be a JSON object that echoes the request `id` exactly, has a boolean `ok` and, when `ok` is true, a protocol `outcome`, and must follow the message rules and limits (section 3). A repeated, extra or late line is therefore an error, and so is any output after the response to the last request of the run, which is recorded against the last scenario. Responses the runner cannot evaluate are treated the same way. Otherwise the adapter process is terminated, the scenario is ADAPTER-ERROR, the bundle is not claim-supporting and the run exits with a failure after writing its reports.
 - **The adapter must stay the same adapter.** An exit the runner did not cause is a protocol error, recorded against the scenario that was running or about to run. After any restart the `capabilities` response must be identical to the first one; a difference is also a protocol error.
 - Choose timeouts that suit your implementation; both values are recorded in the bundle under `run_options`.
 
@@ -151,7 +187,7 @@ Each run writes `results-bundle.json` (format `governed-objects-conformance-resu
 | `attestation` | `self-attested`, `certification: none`, and the statement |
 | `mode`, `claim_supporting`, `claim_support_blockers`, `label` | whether the run can support a claim and why not |
 | `claim_text` | wording for a claim; `null` unless `claim_supporting` |
-| `not_executed_statement` | for example "Not executed by suite 0.2.1: D22-CON-001, D22-CS4-003." when mandatory scenarios could not be executed; present whether or not the bundle supports a claim |
+| `not_executed_statement` | for example "Not executed by suite 0.3.0: D22-CON-001, D22-CS4-003." when mandatory scenarios could not be executed; present whether or not the bundle supports a claim |
 | `suite` | name, version, `prerelease`, integrity status against `SUITE-MANIFEST.json` |
 | `spec` | specification version, revision, profile scope |
 | `scenario_manifest` | scenario count and a hash of the scenario set |
@@ -164,16 +200,16 @@ Each run writes `results-bundle.json` (format `governed-objects-conformance-resu
 
 `claim_supporting` is true only when **all** of these hold:
 
-1. a full run of every scenario, not `--diagnostic`, no `--scenario` subset;
+1. a full run of every scenario, with neither `--diagnostic` nor `--scenario` (naming every scenario with `--scenario` is still a diagnostic run);
 2. a complete adapter declaration and acknowledged fixture definitions;
 3. suite files unmodified: they match `SUITE-MANIFEST.json`;
 4. **the suite version is not a pre-release.** Any semantic-version pre-release suffix (`-dev`, `-alpha`, `-beta`, `-rc.1` and the like) blocks claims;
-5. **a concrete implementation version**: non-empty and not a placeholder. Placeholders are values starting (case-insensitively) with `unversioned`, `unknown` or `dev`. Third-party version formats vary, so semantic versioning is not required;
+5. **an implementation name and version** in the form of section 4, and **a concrete version**: not a placeholder. Placeholders are values starting (case-insensitively) with `unversioned`, `unknown` or `dev`. Third-party version formats vary, so semantic versioning is not required;
 6. no FAIL and no ADAPTER-ERROR.
 
 NOT APPLICABLE, NOT EXECUTABLE and SHOULD-DEVIATION results do not block a claim. Whenever mandatory scenarios are NOT EXECUTABLE, `claim_text` (when present), `not_executed_statement` and `latest.md` name them. `claim_text` also names every scenario with a SHOULD deviation, and lists any declared profiles as not tested by this suite. There is no flag that overrides these rules.
 
-Integrity is hash-based only. `--verify-bundle DIR` checks the hashes and that the bundle was produced by this suite's files, then checks the recorded response envelopes, evaluates the transcript again and derives the suite, specification, scenario set, fixture, declaration, result, message, note, summary and claim fields to compare them. An ADAPTER-ERROR result must show an error in the transcript, or carry the runner's note for a request that got no response; such a note cannot be derived. A redaction label in a recorded request or message is accepted only where default redaction could have written it. What was observed or declared stays self-attested: the transcript responses, the declared capabilities, the fixture acknowledgement, the recorded request for diagnostic mode (`run_options.diagnostic_requested`), and the run's time, command and environment. The bundle is not signed; it does not detect an adapter that lies or a bundle whose transcript and declaration were rewritten consistently. Signing belongs with a certification program, not this suite. The bundle is self-attested.
+Integrity is hash-based only. `--verify-bundle DIR` checks the hashes and that the bundle was produced by this suite's files, then checks the recorded response envelopes, evaluates the transcript again and derives the suite, specification, scenario set, fixture, declaration, result, message, note, summary and claim fields to compare them. An ADAPTER-ERROR result must show an error in the transcript, or carry the runner's note for a request that got no response; such a note cannot be derived. A redaction label in a recorded request or message is accepted only where default redaction could have written it. The bundle and the transcript must hold exactly the keys this suite writes, with no key repeated; neither file may exceed 32 MiB. What was observed or declared stays self-attested: the transcript responses, the declared capabilities, the fixture acknowledgement, the recorded request for diagnostic mode (`run_options.diagnostic_requested`), and the run's time, command and environment. The bundle is not signed; it does not detect an adapter that lies or a bundle whose transcript and declaration were rewritten consistently. Signing belongs with a certification program, not this suite. The bundle is self-attested. [limitations.md](limitations.md) lists what verification takes as recorded.
 
 ## 9. What a default bundle does not contain
 
@@ -236,6 +272,7 @@ To try your own adapter: run the same command with your own adapter command line
 ## 11. Checklist
 
 - [ ] The adapter answers every request line with exactly one response line and echoes `id`.
+- [ ] Nothing but protocol messages reaches standard output, from the adapter, the implementation or their libraries.
 - [ ] `capabilities` returns a complete, honest self-declaration with a concrete `implementation.version`.
 - [ ] `define_fixture_types` implements the received definitions and echoes `fixtures_sha256`; the definitions survive `reset` and are re-applied on `restart`.
 - [ ] `caller_result` is the unmodified value your implementation returned.

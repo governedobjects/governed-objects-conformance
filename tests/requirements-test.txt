@@ -1,0 +1,4 @@
+# Test-only. The runner itself uses the standard library only.
+# Hashes are for Linux x86-64, CPython 3.12.
+hypothesis==6.170.28 --hash=sha256:0aa9cead06a4eff0630596aa230559475d3e190dabb94449ab05e0264604c956
+sortedcontainers==2.4.0 --hash=sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0

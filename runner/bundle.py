@@ -23,16 +23,18 @@ import copy
 import json
 import platform
 import re
+from bisect import bisect_left
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from runner import suite
-from runner.adapter_client import PROTOCOL_ERROR, envelope_problem
-from runner.declaration import claimed_capabilities, extract_declaration, version_problem
-from runner.privacy import ABS_PATH_LABEL, LOCAL_LABEL, WORKDIR_LABEL, Redactor, environment_block, redact_paths
+from runner.adapter_client import PROTOCOL_ERROR, capabilities_depth_problem, envelope_problem, integer_problem
+from runner.declaration import claimed_capabilities, extract_declaration, identity_problem, version_problem
+from runner.privacy import ABS_PATH_LABEL, LOCAL_LABEL, RUNNER_NAME, WORKDIR_LABEL, Redactor, environment_block, redact_paths
 from runner.revisions import load_manifest
+from runner.d22 import work
 from runner.d22.engine import (
     ADAPTER_ERROR,
     FAIL,
@@ -51,6 +53,31 @@ from runner.d22.report import adapter_counts, scenario_class
 BUNDLE_FORMAT = "governed-objects-conformance-results/1"
 BUNDLE_FILE = "results-bundle.json"
 TRANSCRIPT_FILE = "transcripts/adapter.jsonl"
+# No bundle this runner writes comes near this; a larger file is not read.
+MAX_VERIFIED_FILE_BYTES = 32 * 1024 * 1024
+# Starts the note on the last scenario of a run for an error that followed its last request.
+AFTER_RUN_NOTE = "after the last request of the run: "
+# Everything a bundle and its transcript hold: no other key is accepted.
+_BUNDLE_KEYS = set(
+    "bundle_format attestation mode claim_supporting claim_support_blockers label claim_text "
+    "not_executed_statement generated_at suite spec scenario_manifest fixtures adapter environment "
+    "run_options summary results transcripts integrity".split()
+)
+_SECTION_KEYS = {
+    "adapter": set(
+        "command working_directory declaration declaration_valid declaration_problems capabilities_verbatim".split()
+    ),
+    "run_options": set(
+        "request_timeout_seconds startup_timeout_seconds local_detail_included diagnostic_requested".split()
+    ),
+    "transcripts": set("file sha256 scenario_line_sha256".split()),
+    "integrity": set("algorithm bundle_body_sha256".split()),
+}
+_ENVIRONMENT_KEYS = set("runner runner_python os_family architecture suite_version".split())
+_LOCAL_DETAIL_KEYS = set("platform invocation".split())
+_RESULT_KEYS = set("class status must_failures should_deviations notes".split())
+_ROW_KEYS = set("scenario status steps".split())
+_STEP_KEYS = set("name op request response".split())
 ATTESTATION = (
     "SELF-ATTESTED. These results were produced and reported by the party that ran the suite. "
     "They are not certification, not endorsement and not a production-readiness finding."
@@ -106,7 +133,7 @@ def not_executed_statement(version: str, suite_ids: list[str], adapter_ids: list
     """Claim text naming untested mandatory scenarios, worded differently by cause (IR-003):
     suite-caused (no executable assertions yet) versus adapter-caused (the adapter did not
     declare a capability the scenario needs), for example
-    "Not executed by suite 0.2.1: D22-CON-001, D22-CS4-003."."""
+    "Not executed by suite 0.3.0: D22-CON-001, D22-CS4-003."."""
     parts = []
     if suite_ids:
         parts.append(f"Not executed by suite {version}: {', '.join(suite_ids)}.")
@@ -145,9 +172,10 @@ def claim_blockers(
         blockers.append(f"suite integrity {integrity['status']}: " + "; ".join(integrity["differences"][:5]))
     if suite.is_prerelease(version):
         blockers.append(f"suite version {version} is a pre-release")
-    problem = version_problem(implementation.get("version"))
-    if problem:
-        blockers.append(problem)
+    for problem in (identity_problem("name", implementation.get("name")),
+                    version_problem(implementation.get("version"))):
+        if problem:
+            blockers.append(problem)
     desynchronized = sorted(
         sid for sid, r in results.items()
         if r["status"] == ADAPTER_ERROR and any(PROTOCOL_ERROR in note for note in r["notes"])
@@ -178,7 +206,9 @@ def build_claim_text(
     and declared optional profiles, none of which this Core suite tests."""
     claimed = claimed_capabilities(capabilities)
     parts = [
-        f"{implementation['name']} {implementation['version']} passes the Governed Objects Conformance Suite "
+        # claim_blockers has refused any name or version that could close the quotes.
+        f'Implementation "{implementation["name"]}" version "{implementation["version"]}" '
+        "passes the Governed Objects Conformance Suite "
         f"{version} for {manifest['spec_version']} {manifest['spec_revision_label']} {manifest['profile_scope']} "
         "(self-attested; not certified)."
     ]
@@ -337,13 +367,23 @@ def build_bundle(
         "transcripts": {"file": TRANSCRIPT_FILE, "sha256": suite.sha256_bytes(transcript_text.encode("utf-8")), "scenario_line_sha256": line_hashes},
     }
     bundle["integrity"] = {"algorithm": "sha256", "bundle_body_sha256": body_digest(bundle)}
+    if max(len(transcript_text.encode("utf-8")), len(_bundle_text(bundle).encode("utf-8"))) > MAX_VERIFIED_FILE_BYTES:
+        # Verification refuses files this large, so the run can support nothing.
+        blockers = [*blockers, f"the results are larger than the {MAX_VERIFIED_FILE_BYTES} bytes verification accepts"]
+        bundle.update(claim_supporting=False, claim_support_blockers=blockers, claim_text=None,
+                      label=bundle_label(False, bundle["mode"] == "diagnostic"))
+        bundle["integrity"]["bundle_body_sha256"] = body_digest(bundle)
     return bundle, transcript_text, per
+
+
+def _bundle_text(bundle: dict[str, Any]) -> str:
+    return json.dumps(bundle, indent=2, sort_keys=True, default=str) + "\n"
 
 
 def write_bundle(bundle: dict[str, Any], transcript_text: str, out: Path) -> None:
     (out / "transcripts").mkdir(parents=True, exist_ok=True)
     (out / TRANSCRIPT_FILE).write_text(transcript_text, encoding="utf-8")
-    (out / BUNDLE_FILE).write_text(json.dumps(bundle, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    (out / BUNDLE_FILE).write_text(_bundle_text(bundle), encoding="utf-8")
 
 
 class _TranscriptReplay:
@@ -369,10 +409,14 @@ class _TranscriptReplay:
 
 
 _NO_STEP = "the transcript has no further step"
-# What a redaction label may stand for: a user name, host name or home directory.
-_LOCAL_LITERAL = "([^\\s\"'<>]{3,}?)"
+# What a redaction label may stand for: a user name, host name or home directory, of at
+# least this many characters and none of these.
+_MIN_LOCAL = 3
+_NOT_LOCAL = re.compile("[\\s\"'<>]")
 # The most distinct local values one redactor replaces (user, host, node and two home forms).
 _MAX_LOCAL_LITERALS = 5
+# Runner options that make a run diagnostic.
+_DIAGNOSTIC_OPTIONS = ("--diagnostic", "--scenario")
 # Request fields that name protocol things. Local redaction never legitimately erases them.
 _PROTOCOL_KEYS = {"op", "actor", "object_id", "type", "to", "effect", "canonical_identity", "type_identity"}
 
@@ -387,13 +431,52 @@ def _redaction_of(original: str, recorded: str, captures: set[str]) -> bool:
         return True
     if LOCAL_LABEL not in recorded:
         return False
-    pattern = _LOCAL_LITERAL.join(re.escape(part) for part in recorded.split(LOCAL_LABEL))
+    parts = recorded.split(LOCAL_LABEL)
     for text in (by_path, original):
-        match = re.fullmatch(pattern, text)
-        if match:
-            captures.update(match.groups())
+        found = _local_values(text, parts)
+        if found is not None:
+            captures.update(found)
             return True
     return False
+
+
+def _local_values(text: str, parts: list[str]) -> list[str] | None:
+    """What each ``<local>`` between ``parts`` stands for if they are a redaction of
+    ``text``, each value as short as possible from the left; otherwise None. This is a full
+    match of the parts joined by ``_LOCAL_LITERAL``, found without backtracking: first the
+    places each part can start so that the rest still matches, then one pass forwards."""
+    first, last = parts[0], parts[-1]
+    if not text.startswith(first) or not text.endswith(last):
+        return None
+    work.charge(len(parts) * 100 + len(text) // 4)
+    stops = [found.start() for found in _NOT_LOCAL.finditer(text)]
+
+    def next_part(starts: list[int], begin: int) -> int | None:
+        """The nearest of ``starts`` that a value beginning at ``begin`` can reach."""
+        at = bisect_left(starts, begin + _MIN_LOCAL)
+        stop = bisect_left(stops, begin)
+        reach = stops[stop] if stop < len(stops) else len(text)
+        return starts[at] if at < len(starts) and starts[at] <= reach else None
+
+    places = [[len(text) - len(last)]]
+    for part in reversed(parts[1:-1]):
+        starts = []
+        at = text.find(part)
+        while at != -1:
+            work.charge(200)
+            if at + len(part) <= len(text) and next_part(places[-1], at + len(part)) is not None:
+                starts.append(at)
+            at = text.find(part, at + 1) if at < len(text) else -1
+        places.append(starts)
+    values = []
+    position = len(first)
+    for part, starts in zip(parts[1:], reversed(places)):
+        end = next_part(starts, position)
+        if end is None:
+            return None
+        values.append(text[position:end])
+        position = end + len(part)
+    return values
 
 
 def _same_request(sent: Any, recorded: Any, captures: set[str], key: str | None = None) -> bool:
@@ -422,15 +505,19 @@ def _strings(value: Any):
             yield from _strings(v)
 
 
-def _local_redaction_problems(rows: dict[str, dict[str, Any]], captures: set[str]) -> list[str]:
+def _local_redaction_problems(
+    rows: dict[str, dict[str, Any]], results: dict[str, Any], captures: set[str]
+) -> list[str]:
     """The redactor replaces every occurrence of a few local values. So ``<local>`` may stand
-    for only a few distinct values, none of which still appears in the transcript."""
+    for only a few distinct values, none of which the transcript or a result message still
+    records."""
     if len(captures) > _MAX_LOCAL_LITERALS:
         return [f"{LOCAL_LABEL} stands for more distinct values than local redaction replaces"]
-    kept = [s.replace(LOCAL_LABEL, "\0").replace(ABS_PATH_LABEL, "\0")
-            for row in rows.values() for s in _strings(row["steps"])]
+    recorded: list[Any] = [row["steps"] for row in rows.values()]
+    recorded += [[r["must_failures"], r["should_deviations"], r["notes"]] for r in results.values()]
+    kept = [s.replace(LOCAL_LABEL, "\0").replace(ABS_PATH_LABEL, "\0") for s in _strings(recorded)]
     if any(value in text for value in captures for text in kept):
-        return [f"{LOCAL_LABEL} replaces a value that the transcript also records unredacted"]
+        return [f"{LOCAL_LABEL} replaces a value that the bundle also records unredacted"]
     return []
 
 
@@ -442,6 +529,7 @@ def _envelope_problems(rows: dict[str, dict[str, Any]], captures: set[str]) -> l
     for sid in sorted(rows):
         previous = None
         for step in rows[sid]["steps"]:
+            work.reset()
             response = step["response"]
             echoed = response.get("id") if isinstance(response, dict) else None
             problem = envelope_problem(response, echoed)
@@ -464,10 +552,14 @@ _NO_ANSWER = (PROTOCOL_ERROR, "did not answer", "closed stdin", "closed stdout")
 
 
 def _same_messages(derived: list[str], recorded: Any, captures: set[str]) -> bool:
+    def same(message: str, copy_of_it: str) -> bool:
+        work.reset()
+        return _redaction_of(message, copy_of_it, captures)
+
     return (
         isinstance(recorded, list)
         and len(recorded) == len(derived)
-        and all(isinstance(r, str) and _redaction_of(d, r, captures) for d, r in zip(derived, recorded))
+        and all(isinstance(r, str) and same(d, r) for d, r in zip(derived, recorded))
     )
 
 
@@ -478,14 +570,23 @@ def _replay(
     capabilities: dict[str, Any],
     comparison: str,
     captures: set[str],
+    last: bool,
 ) -> tuple[str | None, list[str]]:
     """Evaluate a recorded scenario again. Returns (not-executable cause, problems)."""
     sid = scenario["id"]
     errored = result["status"] == ADAPTER_ERROR
+    # Output after the last request leaves nothing to evaluate. Its note, on the last
+    # scenario only, turns that result into ADAPTER-ERROR and keeps everything else.
+    notes = result["notes"]
+    after = bool(last and errored and notes and isinstance(notes[-1], str)
+                 and notes[-1].startswith(AFTER_RUN_NOTE) and PROTOCOL_ERROR in notes[-1])
+    if after:
+        result = {**result, "notes": notes[:-1]}
     if errored and not row["steps"] and len(result["notes"]) == 1 and result["notes"][0].startswith(_NOT_RUN_NOTES):
         found = [f"{sid}: an ADAPTER-ERROR result records failures"] if (
             result["must_failures"] or result["should_deviations"]) else []
         return None, found
+    work.reset()  # for matching the first recorded request
     client = _TranscriptReplay(capabilities, row["steps"], captures)
     outcome = run_d22_scenario(client, scenario, relationship_comparison=comparison)
     problems = []
@@ -493,7 +594,9 @@ def _replay(
         (s["name"], s["op"]) for s in outcome.steps
     ] != [(s["name"], s["op"]) for s in row["steps"]]:
         problems.append(f"{sid}: transcript steps differ from the steps the scenario sends")
-    if outcome.status != result["status"]:
+    if after:
+        errored = client.exhausted is not None or not row["steps"]
+    if outcome.status != result["status"] and not after:
         problems.append(f"{sid}: recorded status {result['status']}, but the transcript evaluates to {outcome.status}")
     keys = ["must_failures", "should_deviations", "notes"]
     if errored and client.exhausted:
@@ -519,15 +622,76 @@ def verify_bundle(out: Path, root: Path) -> list[str]:
     produced by this exact suite."""
     try:
         return _verify(out, root)
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
-        return [f"malformed bundle or transcript: {type(exc).__name__}: {exc}"]
+    except work.WorkLimitExceeded as exc:
+        return [f"refused: {exc}"]
+    except Exception as exc:  # noqa: BLE001
+        return [f"malformed bundle or transcript: {type(exc).__name__}: {str(exc)[:300]}"]
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        repeated = sorted(k for k, n in Counter(k for k, _ in pairs).items() if n > 1)
+        raise ValueError(f"a key is repeated: {repeated[0]!r:.80}")
+    return out
+
+
+def _load(text: str) -> Any:
+    """JSON that every reader takes the same way: no repeated key, no ``NaN`` or infinity."""
+
+    def refuse(name: str) -> Any:
+        raise ValueError(f"{name} is not JSON")
+
+    return json.loads(text, object_pairs_hook=_unique_keys, parse_constant=refuse)
+
+
+def _read(path: Path) -> bytes:
+    if not path.is_file() or path.stat().st_size > MAX_VERIFIED_FILE_BYTES:
+        raise OSError(f"not a regular file of at most {MAX_VERIFIED_FILE_BYTES} bytes")
+    return path.read_bytes()
+
+
+def _keys(name: str, value: Any, expected: set[str]) -> list[str]:
+    if not isinstance(value, dict):
+        return [f"{name} is not an object"]
+    if set(value) == expected:
+        return []
+    extra, missing = sorted(set(value) - expected), sorted(expected - set(value))
+    return [f"{name} does not hold what this suite writes (unknown: {extra!r:.120}; missing: {missing!r:.120})"]
+
+
+def _layout_problems(bundle: dict[str, Any], rows: dict[str, dict[str, Any]]) -> list[str]:
+    """A bundle holds only what the runner writes, so that nothing in it goes unexamined."""
+    problems = _keys("the bundle", bundle, _BUNDLE_KEYS)
+    for name, expected in _SECTION_KEYS.items():
+        problems += _keys(name, bundle[name], expected)
+    environment = bundle["environment"]
+    local = bundle["run_options"]["local_detail_included"]
+    if not isinstance(local, bool):
+        problems.append("run_options.local_detail_included is not a boolean")
+    problems += _keys("environment", environment, _ENVIRONMENT_KEYS | ({"local_detail"} if local else set()))
+    if local:
+        problems += _keys("environment.local_detail", environment.get("local_detail"), _LOCAL_DETAIL_KEYS)
+    for sid, result in bundle["results"].items():
+        problems += _keys(f"results.{sid}", result, _RESULT_KEYS)
+    for sid, row in rows.items():
+        problems += _keys(f"{sid}: transcript row", row, _ROW_KEYS)
+        for step in row["steps"]:
+            problems += _keys(f"{sid}: transcript step", step, _STEP_KEYS)
+    if bundle["integrity"].get("algorithm") != "sha256":
+        problems.append("integrity.algorithm is not sha256")
+    if set(bundle["transcripts"]["scenario_line_sha256"]) != set(rows):
+        problems.append("transcript line hashes name other scenarios than the transcript")
+    if environment.get("runner") != RUNNER_NAME or environment.get("suite_version") != bundle["suite"]["version"]:
+        problems.append("environment names another runner or suite version")
+    return problems
 
 
 def _verify(out: Path, root: Path) -> list[str]:
     problems: list[str] = []
     try:
-        bundle = json.loads((out / BUNDLE_FILE).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        bundle = _load(_read(out / BUNDLE_FILE).decode("utf-8"))
+    except (OSError, ValueError) as exc:
         return [f"cannot read {BUNDLE_FILE}: {exc}"]
     if bundle.get("bundle_format") != BUNDLE_FORMAT:
         problems.append(f"unknown bundle_format {bundle.get('bundle_format')!r}")
@@ -536,15 +700,15 @@ def _verify(out: Path, root: Path) -> list[str]:
     if bundle["transcripts"]["file"] != TRANSCRIPT_FILE:
         problems.append(f"transcript file is not {TRANSCRIPT_FILE}")
     try:
-        raw = (out / TRANSCRIPT_FILE).read_bytes()
+        raw = _read(out / TRANSCRIPT_FILE)
     except OSError as exc:
         return problems + [f"cannot read transcripts: {exc}"]
     if suite.sha256_bytes(raw) != bundle["transcripts"]["sha256"]:
         problems.append("transcript file hash mismatch")
     seen: dict[str, str] = {}
     rows: dict[str, dict[str, Any]] = {}
-    for line in raw.decode("utf-8").splitlines():
-        row = json.loads(line)
+    for line in raw.decode("utf-8").removesuffix("\n").split("\n"):
+        row = _load(line)
         if row["scenario"] in rows:
             problems.append(f"transcript repeats {row['scenario']}")
         rows[row["scenario"]] = row
@@ -590,6 +754,7 @@ def _verify(out: Path, root: Path) -> list[str]:
     manifest = load_manifest(root, bundle["spec"]["revision"])
     if bundle["scenario_manifest"]["scenario_set_sha256"] != suite.scenario_set_digest(root, manifest)["sha256"]:
         problems.append("scenario set differs from the one that produced the bundle")
+    problems += _layout_problems(bundle, rows)
     return problems + _derived_problems(bundle, rows, root, manifest, live)
 
 
@@ -644,6 +809,9 @@ def _derived_problems(
     })
     adapter = bundle["adapter"]
     capabilities = adapter["capabilities_verbatim"]
+    problem = capabilities_depth_problem(capabilities) or integer_problem(capabilities)
+    if problem:
+        return problems + [f"adapter.capabilities_verbatim: {problem}"]
     declaration, declaration_problems = extract_declaration(capabilities, manifest)
     expect("adapter.declaration", adapter["declaration"], declaration)
     expect("adapter.declaration_problems", adapter["declaration_problems"], declaration_problems)
@@ -651,16 +819,18 @@ def _derived_problems(
 
     per: dict[str, Any] = {}
     captures: set[str] = set()
-    problems += _envelope_problems(rows, captures)
+    refused = _envelope_problems(rows, captures)
+    if refused:
+        return problems + refused  # nothing the runner would not have accepted is evaluated
     comparison = manifest.get("relationship_comparison", "set_with_uniqueness")
     for scenario in scenarios:
         sid = scenario["id"]
         result = results[sid]
         expect(f"{sid}: class", result["class"], scenario_class(scenario))
-        cause, found = _replay(scenario, rows[sid], result, capabilities, comparison, captures)
+        cause, found = _replay(scenario, rows[sid], result, capabilities, comparison, captures, sid == max(results))
         problems += found
         per[sid] = {**result, "not_executable_cause": cause}
-    problems += _local_redaction_problems(rows, captures)
+    problems += _local_redaction_problems(rows, results, captures)
     summary = _summary(scenarios, per)
     expect("summary", bundle["summary"], summary)
 
@@ -669,8 +839,12 @@ def _derived_problems(
     if not isinstance(requested, bool):
         problems.append("run_options.diagnostic_requested is not a boolean")
     invocation = bundle["environment"].get("local_detail", {}).get("invocation", [])
-    if "--diagnostic" in invocation and requested is not True:
+    options = [str(a).split("=", 1)[0] for a in invocation]
+    if any(o in _DIAGNOSTIC_OPTIONS for o in options) and requested is not True:
         problems.append("the recorded invocation asked for diagnostic mode but the run options do not")
+    if any(len(o) > 2 and o not in _DIAGNOSTIC_OPTIONS and any(full.startswith(o) for full in _DIAGNOSTIC_OPTIONS)
+           for o in options):
+        problems.append("the recorded invocation abbreviates --diagnostic or --scenario, which the runner does not accept")
     diagnostic = requested or not complete
     expect("mode", mode, "diagnostic" if diagnostic else "full")
     blockers = claim_blockers(

@@ -7,9 +7,11 @@ never inspects the implementation, its source or how it was built."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from runner.d22.referee import as_token, compile_grammar
+from runner.privacy import ABS_PATH_LABEL, COMMIT_HASH_LABEL, LOCAL_LABEL
 
 # A claim-supporting bundle needs a concrete implementation version. Third-party version
 # formats vary, so semantic versioning is not required; only empty values and these
@@ -17,10 +19,36 @@ from runner.d22.referee import as_token, compile_grammar
 PLACEHOLDER_VERSION_PREFIXES = ("unversioned", "unknown", "dev")
 
 
+# The name and version are the only adapter text a claim states outright. They are limited to
+# one word of these characters, so that they cannot read as wording of the claim, and are
+# quoted there. A label that default redaction writes is allowed among those characters. It
+# counts in full towards the length, and labels alone are no name or version.
+IDENTITY_MAX_LENGTH = {"name": 128, "version": 64}
+_IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+/@:-]*")
+
+
+def identity_problem(field: str, value: object) -> str | None:
+    """Why ``value`` cannot be the implementation ``field`` (name or version) in a claim, or
+    None. The message does not repeat an unfit value."""
+    if not isinstance(value, str) or not value.strip():
+        return f"implementation {field} is empty"
+    text, rest = value, value
+    for label in (ABS_PATH_LABEL, LOCAL_LABEL, COMMIT_HASH_LABEL):
+        text, rest = text.replace(label, "x"), rest.replace(label, "")
+    if not rest.strip():
+        return f"implementation {field} cannot appear in a claim: it holds nothing but redaction labels"
+    limit = IDENTITY_MAX_LENGTH[field]
+    if len(value) > limit or not _IDENTITY.fullmatch(text):
+        return (f"implementation {field} cannot appear in a claim: it must be at most {limit} characters, "
+                "begin with an ASCII letter or digit and hold only ASCII letters, digits and . _ + - / @ :")
+    return None
+
+
 def version_problem(version: object) -> str | None:
     """Why ``version`` cannot appear in a claim, or None if it is a concrete version."""
-    if not isinstance(version, str) or not version.strip():
-        return "implementation version is empty"
+    problem = identity_problem("version", version)
+    if problem:
+        return problem
     lowered = version.strip().lower()
     for prefix in PLACEHOLDER_VERSION_PREFIXES:
         if lowered.startswith(prefix):

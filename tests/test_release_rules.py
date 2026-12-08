@@ -65,7 +65,7 @@ class PrereleaseTests(unittest.TestCase):
                 self.assertEqual(verify_bundle(Path(tmp) / "out", root), [])
 
     def test_real_suite_version_is_the_release(self):
-        self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.2.1")
+        self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.3.0")
 
 
 class ImplementationVersionTests(unittest.TestCase):
@@ -92,7 +92,7 @@ class ImplementationVersionTests(unittest.TestCase):
             root = _copy_suite(Path(tmp) / "suite", "1.0.0")
             bundle = _run(root, Path(tmp) / "out", env={"FAKE_ADAPTER_VERSION": "2026.11-r45"})
             self.assertTrue(bundle["claim_supporting"], bundle["claim_support_blockers"])
-            self.assertIn("fake-third-party 2026.11-r45", bundle["claim_text"])
+            self.assertIn('Implementation "fake-third-party" version "2026.11-r45"', bundle["claim_text"])
 
 
 class ClaimTextNamesUntestedTests(unittest.TestCase):
@@ -121,7 +121,7 @@ class ClaimTextNamesUntestedTests(unittest.TestCase):
             self.assertIn(expected, bundle["claim_text"])
             self.assertIn(expected, (out / "latest.md").read_text(encoding="utf-8"))
             self.assertEqual(verify_bundle(out, root), [])
-            self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.2.1")
+            self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.3.0")
 
     def test_report_names_them_even_when_the_bundle_supports_no_claim(self):
         with tempfile.TemporaryDirectory() as tmp:

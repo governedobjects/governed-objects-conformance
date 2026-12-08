@@ -22,7 +22,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from runner.adapter_client import AdapterClient
+from runner.adapter_client import PROTOCOL_ERROR, AdapterClient
 from runner.engine import (
     _get_path,
     _resolve,
@@ -30,7 +30,7 @@ from runner.engine import (
     evaluate_assertion,
     load_scenarios,
 )
-from runner.d22 import referee
+from runner.d22 import referee, work
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -242,8 +242,27 @@ def run_d22_scenario(
         out.must_failures.append(f"[declaration] {unusable}; no step was sent")
         return out
 
-    ctx: dict[str, Any] = {"caps": caps, "_steps": [], "_req": {}, "_supplied": []}
     out = ScenarioOutcome(sid, PASS)
+    work.reset()
+    try:
+        _execute(client, scenario, out, relationship_comparison)
+    except work.WorkLimitExceeded as exc:
+        out.status = ADAPTER_ERROR
+        out.notes.append(f"{PROTOCOL_ERROR}: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        # Whatever the responses hold, a scenario ends with a result. One the runner cannot
+        # evaluate counts against the protocol and supports no claim.
+        out.status = ADAPTER_ERROR
+        out.notes.append(f"{PROTOCOL_ERROR}: the runner could not evaluate the responses ({type(exc).__name__})")
+    return out
+
+
+def _execute(
+    client: AdapterClient, scenario: dict[str, Any], out: ScenarioOutcome, relationship_comparison: str
+) -> None:
+    """Send the scenario's steps and evaluate its assertions into ``out``."""
+    caps = client.capabilities
+    ctx: dict[str, Any] = {"caps": caps, "_steps": [], "_req": {}, "_supplied": []}
     for idx, step in enumerate(scenario.get("steps", [])):
         op = step["op"]
         payload = {
@@ -259,7 +278,7 @@ def run_d22_scenario(
         except Exception as exc:  # noqa: BLE001
             out.status = ADAPTER_ERROR
             out.notes.append(f"step {name} ({op}): {exc}")
-            return out
+            return
         record = {"name": name, "op": op, "request": payload, "response": resp}
         ctx["_steps"].append(record)
         out.steps.append(record)
@@ -270,7 +289,7 @@ def run_d22_scenario(
         if resp.get("ok") is False:
             out.status = ADAPTER_ERROR
             out.notes.append(f"step {name} ({op}) request error: {resp.get('error')}")
-            return out
+            return
         if "precondition_outcomes" in step and resp.get("outcome") not in step["precondition_outcomes"]:
             out.status = NOT_EXECUTABLE
             out.not_executable_cause = NOT_EXECUTABLE_ADAPTER
@@ -279,7 +298,7 @@ def run_d22_scenario(
                 f"setup step {name} ({op}) gave {resp.get('outcome')} ({resp.get('outcome_detail')}); "
                 f"the scenario's provocation could not be established"
             )
-            return out
+            return
         if resp.get("unmappable"):
             if step.get("allow_unmappable"):
                 out.status = NOT_EXECUTABLE
@@ -288,10 +307,10 @@ def run_d22_scenario(
                     f"not executed because the adapter did not declare this as expressible: "
                     f"step {name} ({op}) is not expressible on this adapter: {resp.get('outcome_detail')}"
                 )
-                return out
+                return
             out.status = ADAPTER_ERROR
             out.notes.append(f"step {name} ({op}) unexpectedly UNMAPPABLE: {resp.get('outcome_detail')}")
-            return out
+            return
 
     for problem in referee.grammar_violations([s["response"] for s in out.steps], caps.get("version_token_grammar")):
         out.must_failures.append(f"[declaration] {problem}")
@@ -313,7 +332,6 @@ def run_d22_scenario(
         out.status = FAIL
     elif out.should_deviations:
         out.status = SHOULD_DEVIATION
-    return out
 
 
 def _label(assertion: dict[str, Any]) -> str:
@@ -347,7 +365,7 @@ def _history(resp: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _rel_set(view: dict[str, Any] | None) -> list[tuple[str, str]]:
-    return sorted((r.get("type"), r.get("target")) for r in (view or {}).get("relationships") or [])
+    return sorted(((r.get("type"), r.get("target")) for r in (view or {}).get("relationships") or []), key=repr)
 
 
 def _canonical_snapshot(view: dict[str, Any] | None) -> dict[str, Any]:
@@ -573,7 +591,7 @@ def _evaluate(
     if "relationships_equal" in a:
         spec = a["relationships_equal"]
         got = _rel_set(_observer(_step(ctx, spec["step"])) or _step(ctx, spec["step"]).get("semantic_view"))
-        want = sorted((r["type"], r["target"]) for r in spec["expected"])
+        want = sorted(((r["type"], r["target"]) for r in spec["expected"]), key=repr)
         if got != want:
             return False, f"relationships {got} != expected {want}", None
         return True, "", None

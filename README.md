@@ -8,11 +8,11 @@ Version numbers of the suite, the specification and any runtime are independent 
 
 | Suite version | Specification revision targeted | Scope |
 | --- | --- | --- |
-| `0.2.1` | `v0alpha1 draft2.2` | Core |
+| `0.3.0` | `v0alpha1 draft2.2` | Core |
 
 The suite version is stored only in the file `VERSION`. `SUITE.json` states which specification revision each suite version targets. Suite, specification and runtime version numbers are not linked: a new suite version may target the same specification revision, and a runtime release does not imply a suite release.
 
-`VERSION` is `0.2.1`. A `0.x` suite version is not itself a pre-release marker: results from it can support a claim once the other [release rules](#release-rules) are met. A suite version with a semantic-version pre-release suffix (`-dev`, `-alpha`, `-beta`, `-rc.1` and the like) is what cannot support a claim.
+`VERSION` is `0.3.0`. A `0.x` suite version is not itself a pre-release marker: results from it can support a claim once the other [release rules](#release-rules) are met. A suite version with a semantic-version pre-release suffix (`-dev`, `-alpha`, `-beta`, `-rc.1` and the like) is what cannot support a claim.
 
 ## What is in this repository
 
@@ -21,7 +21,7 @@ The suite version is stored only in the file `VERSION`. `SUITE.json` states whic
 - `protocol/`: the adapter protocol (NDJSON over stdin/stdout) and its JSON Schema. It is test infrastructure, not a Governed Objects interchange or wire format.
 - `runner/`: the runner (Python standard library only).
 - `docs/`: the [adapter-author guide](docs/adapter-guide.md), the [requirement gap table](docs/gap-table.md), the conformance model and the scenario format.
-- `tests/`: the suite's self-tests and a sample third-party-style adapter (`tests/fake_adapter.py`). Run the self-tests from the root of this repository with `python -m unittest discover -s tests`.
+- `tests/`: the suite's self-tests and a sample third-party-style adapter (`tests/fake_adapter.py`). Run the self-tests from the root of this repository with `python -m unittest discover -s tests`. The generated (property and fuzz) tests need Hypothesis, a test-only dependency pinned in `tests/requirements-test.txt`; without it they are skipped, unless `REQUIRE_HYPOTHESIS=1` is set. `HYPOTHESIS_PROFILE=deep` runs many more cases. The runner itself uses only the standard library.
 - `LICENSE` and `NOTICE`.
 
 ## How to run it
@@ -37,7 +37,7 @@ python -m runner --verify-bundle results
 
 - The command is split with shell quoting rules and run without a shell. Use `--adapter-cwd DIR` to set its working directory.
 - The runner starts the adapter once, resets it between scenarios, and gives each request a timeout (`--request-timeout`, default 30 seconds; `--startup-timeout`, default 300 seconds, for the first response).
-- `--diagnostic` and `--scenario ID` run a subset or mark the run diagnostic; such bundles never support a claim.
+- `--diagnostic` marks a run diagnostic, and `--scenario ID` selects scenarios and does the same; such bundles never support a claim.
 - Example adapters live with their runtimes: https://github.com/governedobjects/governed-objects-python/tree/main/conformance-adapter and https://github.com/governedobjects/governed-objects-go/tree/main/conformance-adapter. Each runtime's README gives its exact command; use a separate `--output-dir` for each run.
 - Tested on Linux. macOS is expected to work but is untested. On Windows, use WSL. The adapters are `bash` scripts.
 
@@ -65,7 +65,7 @@ The Governed Objects Specification's [TRADEMARKS.md](https://github.com/governed
 
 When a bundle supports a claim, its `claim_text` field contains wording of the form:
 
-> `<implementation> <version>` passes the Governed Objects Conformance Suite `<suite version>` for `v0alpha1 draft2.2` Core (self-attested; not certified). [Not executed by suite `<suite version>`: `<IDs>`.] Conditional capabilities claimed: `<capability>`, ... [SHOULD deviations: `<IDs>`.] [Profiles declared but not tested by this suite: `"<profile>"`, ...]
+> Implementation "`<name>`" version "`<version>`" passes the Governed Objects Conformance Suite `<suite version>` for `v0alpha1 draft2.2` Core (self-attested; not certified). [Not executed by suite `<suite version>`: `<IDs>`.] Conditional capabilities claimed: `<capability>`, ... [SHOULD deviations: `<IDs>`.] [Profiles declared but not tested by this suite: `"<profile>"`, ...]
 
 ## Release rules
 
@@ -74,7 +74,7 @@ When a bundle supports a claim, its `claim_text` field contains wording of the f
    - **Suite-caused**: the scenario defines no assertions yet (planned for a later suite version), whatever the adapter declares. This does not block a claim. Named, for example: "Not executed by suite 0.2.1: D22-CON-001, D22-CS4-003."
    - **Adapter-caused**: the scenario's trigger condition is present, but a harness capability it also needs was not declared, or a step came back UNMAPPABLE. This blocks a claim: an adapter cannot obtain a claim-supporting result by declaring fewer capabilities than its implementation has. Named, for example: "Not executed because the adapter did not declare a capability the scenario needs: C-REL-009."
 
-Other conditions, all required: a full run of every scenario (not `--diagnostic`, not a subset); a complete adapter declaration; fixture definitions acknowledged by the adapter; an unmodified suite whose files match `SUITE-MANIFEST.json`; a concrete implementation version (non-empty and not a placeholder such as one starting with `unversioned`, `unknown` or `dev`; semantic versioning is not required); and no FAIL or ADAPTER-ERROR on any scenario. A request that times out is reported as ADAPTER-ERROR.
+Other conditions, all required: a full run of every scenario (neither `--diagnostic` nor `--scenario`); a complete adapter declaration; fixture definitions acknowledged by the adapter; an unmodified suite whose files match `SUITE-MANIFEST.json`; an implementation name and version that are each a single word of ASCII letters, digits and `. _ + - / @ :` (see the adapter-author guide); a concrete version (not a placeholder such as one starting with `unversioned`, `unknown` or `dev`; semantic versioning is not required); and no FAIL or ADAPTER-ERROR on any scenario. A request that times out is reported as ADAPTER-ERROR.
 
 ## What the suite does not test
 

@@ -16,6 +16,8 @@ The command is split with shell quoting rules and run **without a shell**. The r
 
 - stdin/stdout, newline-delimited JSON; one request line, one response line.
 - The request `id` is echoed in the response.
+- Standard output carries protocol messages only; diagnostics go to standard error.
+- The runner limits the size and nesting of what an adapter sends; the [adapter-author guide](../docs/adapter-guide.md) lists the message rules and limits.
 
 ## Operations
 

@@ -2,9 +2,9 @@
 
 Status: Experimental. This table classifies every Core requirement identifier of the targeted specification revision (`v0alpha1 draft2.2`, 66 identifiers) by what suite `0.1.x` tests. It is the public list of gaps; the suite does not claim to cover every requirement.
 
-## Not executable in suite 0.2.1
+## Not executable in suite 0.3.0
 
-Two mandatory scenarios exist but define no assertions yet, so suite `0.2.1` records them as NOT EXECUTABLE for every adapter, whatever the adapter declares. Their steps are not sent to the adapter. Both are planned for a later suite version. Every claim-supporting bundle names them in its claim text.
+Two mandatory scenarios exist but define no assertions yet, so suite `0.3.0` records them as NOT EXECUTABLE for every adapter, whatever the adapter declares. Their steps are not sent to the adapter. Both are planned for a later suite version. Every claim-supporting bundle names them in its claim text.
 
 | Scenario | What it would test | Requirements affected |
 | --- | --- | --- |

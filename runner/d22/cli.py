@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any
 
 from runner import suite
-from runner.adapter_client import AdapterClient, AdapterError
+from runner.adapter_client import PROTOCOL_ERROR, AdapterClient, AdapterError, CapabilitiesRefused, SetupFailed
 from runner.adapter_client import DEFAULT_REQUEST_TIMEOUT, DEFAULT_STARTUP_TIMEOUT
-from runner.bundle import build_bundle, write_bundle
+from runner.bundle import AFTER_RUN_NOTE, build_bundle, write_bundle
 from runner.d22.engine import ADAPTER_ERROR, RESULT_KEY, ScenarioOutcome, load_draft22_scenarios, run_d22_scenario
 from runner.d22.report import write_reports
 from runner.declaration import extract_declaration
@@ -33,7 +33,8 @@ def run_draft22(repo_root: Path, manifest: dict[str, Any], args: argparse.Namesp
             raise SystemExit(f"unknown scenario ids: {sorted(unknown)}")
         scenarios = [s for s in all_scenarios if s["id"] in wanted]
     complete = len(scenarios) == len(all_scenarios)
-    diagnostic = bool(getattr(args, "diagnostic", False))
+    # Selecting scenarios explicitly makes a run diagnostic, even if it names all of them.
+    diagnostic = bool(getattr(args, "diagnostic", False) or getattr(args, "scenario", None))
     output_dir = Path(args.output_dir).resolve() if args.output_dir else Path.cwd() / "conformance-results"
 
     fixtures, fixtures_sha = suite.load_fixtures(repo_root)
@@ -56,18 +57,19 @@ def run_draft22(repo_root: Path, manifest: dict[str, Any], args: argparse.Namesp
     steps: dict[str, Any] = {}
     try:
         try:
-            caps = client.read_capabilities()
+            caps = client.capabilities = client.read_capabilities()
             declaration, problems = extract_declaration(caps, manifest)
-            if problems and not diagnostic and not getattr(args, "scenario", None):
+            full_run = not diagnostic
+            if problems and full_run:
                 raise SystemExit("adapter declaration incomplete (use --diagnostic to run anyway):\n  " + "\n  ".join(problems))
-            client.request({"op": "reset"})
-            ack = client.define_fixtures(fixtures, fixtures_sha)
-            acknowledged = ack.get("fixtures_sha256") == fixtures_sha and ack.get("outcome") == "ACCEPTED"
-            if not acknowledged and not diagnostic and not getattr(args, "scenario", None):
-                raise SystemExit(
-                    "adapter did not acknowledge the suite fixture definitions (define_fixture_types must echo "
-                    f"fixtures_sha256 {fixtures_sha}; got {ack.get('fixtures_sha256')!r})"
-                )
+            acknowledged = True
+            try:
+                client.reset()
+                client.define_fixtures(fixtures, fixtures_sha)
+            except SetupFailed as exc:
+                if full_run:
+                    raise SystemExit(str(exc)) from None
+                acknowledged = False
             comparison = manifest.get("relationship_comparison", "set_with_uniqueness")
             dead_reason: str | None = None
             failed_starts = 0
@@ -94,18 +96,27 @@ def run_draft22(repo_root: Path, manifest: dict[str, Any], args: argparse.Namesp
                     if dead_reason is not None or not client.alive:
                         # A previous request timed out (or the adapter died): start it again.
                         client.restart()
-                        again = client.request({"op": "capabilities"}).get("capabilities") or {}
+                        again = client.read_capabilities()
                         if suite.canonical_json(again) != suite.canonical_json(caps):
                             raise client.protocol_error(
                                 "capabilities", "the capabilities differ from the original declaration after a restart"
                             )
                         dead_reason = None
                         failed_starts = 0
-                    client.request({"op": "reset"})
-                    ack = client.define_fixtures(fixtures, fixtures_sha)
-                    if ack.get("fixtures_sha256") != fixtures_sha:
-                        acknowledged = False
+                    client.reset()
+                    client.define_fixtures(fixtures, fixtures_sha)
                     outcome = run_d22_scenario(client, scenario, relationship_comparison=comparison)
+                    client.protocol_errors.extend(
+                        f"{sid}: {note}" for note in outcome.notes if note.startswith(PROTOCOL_ERROR)
+                    )
+                except SetupFailed as exc:
+                    # The adapter is still there, but this scenario has no known starting state.
+                    if "fixture" in str(exc):
+                        acknowledged = False
+                    outcome = ScenarioOutcome(sid, ADAPTER_ERROR)
+                    outcome.notes.append(f"adapter unavailable before the scenario could run: {exc}")
+                except CapabilitiesRefused:
+                    raise  # stops the run, as at startup
                 except AdapterError as exc:
                     dead_reason = str(exc)
                     failed_starts += 1 if not client.alive else 0
@@ -116,6 +127,13 @@ def run_draft22(repo_root: Path, manifest: dict[str, Any], args: argparse.Namesp
                 per[sid] = outcome.as_dict()
                 steps[sid] = outcome.steps
                 print(f"[{RESULT_KEY}] {sid}: {outcome.status}")
+            try:
+                client.finish()
+            except AdapterError as exc:
+                # No later request can carry it, so the last scenario of the run does.
+                sid = scenarios[-1]["id"]
+                per[sid] = {**per[sid], "status": ADAPTER_ERROR, "notes": [*per[sid]["notes"], f"{AFTER_RUN_NOTE}{exc}"]}
+                print(f"[{RESULT_KEY}] {sid}: {ADAPTER_ERROR} ({exc})")
         except AdapterError as exc:
             raise SystemExit(f"adapter failed: {exc}") from None
     finally:

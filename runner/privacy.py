@@ -19,6 +19,8 @@ from typing import Any
 ABS_PATH_LABEL = "<abs-path>"
 WORKDIR_LABEL = "<adapter-workdir>"
 LOCAL_LABEL = "<local>"
+COMMIT_HASH_LABEL = "<commit-hash>"
+RUNNER_NAME = "governed-objects-conformance runner (python)"
 # POSIX absolute paths with at least two segments, and Windows drive-letter paths.
 _POSIX = r"(?<![A-Za-z0-9_.\-:/~])/(?:[^\s/\"'`<>|;,()\[\]{}=]+/)+[^\s/\"'`<>|;,()\[\]{}=]*"
 _WINDOWS = r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'`<>|;,()\[\]{}=]*"
@@ -88,7 +90,7 @@ class Redactor:
         if isinstance(value, (list, tuple)):
             return [self._clean(v, build) for v in value]
         if isinstance(value, str):
-            return _HASH.sub("<commit-hash>", value)
+            return _HASH.sub(COMMIT_HASH_LABEL, value)
         return value
 
     def apply(self, value: Any) -> Any:
@@ -110,7 +112,7 @@ def environment_block(*, suite_version: str, local_detail: bool, invocation: lis
     import sys
 
     env: dict[str, Any] = {
-        "runner": "governed-objects-conformance runner (python)",
+        "runner": RUNNER_NAME,
         "runner_python": sys.version.split()[0],
         "os_family": platform.system() or "unknown",
         "architecture": platform.machine() or "unknown",

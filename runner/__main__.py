@@ -28,6 +28,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="python -m runner",
         description="Governed Objects conformance runner (Core target). Results are self-attested.",
+        allow_abbrev=False,  # the recorded invocation shows each option as it is named
     )
     parser.add_argument("--spec-revision", choices=list(supported_revisions()), default=DEFAULT_SPEC_REVISION)
     parser.add_argument(

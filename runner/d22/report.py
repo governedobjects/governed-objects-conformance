@@ -20,6 +20,7 @@ from runner.d22.engine import (
     is_conditional,
     load_inherited_map,
 )
+from runner.declaration import identity_problem
 
 CLAIM_SCOPE = (
     "Where 'Claim supported' is yes, the implementation passed all mandatory Core scenarios of the targeted specification revision "
@@ -80,6 +81,11 @@ def adapter_counts(scenarios: list[dict[str, Any]], per: dict[str, Any]) -> dict
     }
 
 
+def _identity(field: str, value: Any) -> str:
+    """A declared name or version as a report shows it: quoted, or not at all."""
+    return "(not shown: not in the allowed form)" if identity_problem(field, value) else f'`"{value}"`'
+
+
 def _cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
@@ -123,7 +129,7 @@ def _write_latest_md(output_dir, manifest, scenarios, results, counts, inv, bund
         f"(integrity: {bundle['suite']['integrity']['status']})",
         f"- Specification: `{bundle['spec']['version']}` revision `{bundle['spec']['revision']}`, "
         f"profile scope {bundle['spec']['profile_scope']} (Portable Restoration Continuity is not in scope)",
-        f"- Implementation (self-declared): `{impl['name']}` `{impl['version']}`",
+        f"- Implementation (self-declared): {_identity('name', impl['name'])} version {_identity('version', impl['version'])}",
         f"- Generated: {bundle['generated_at']}",
         f"- Claim supporting: {'yes' if bundle['claim_supporting'] else 'NO'}",
     ]
